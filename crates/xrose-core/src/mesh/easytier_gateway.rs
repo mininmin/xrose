@@ -24,6 +24,10 @@ use tokio_smoltcp::{self as stack, smoltcp};
 
 type Ports = Arc<Mutex<HashSet<(IpProtocol, u16)>>>;
 
+const MAX_CLIENTS: usize = 512;
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const DNS_UDP_IDLE: Duration = Duration::from_secs(15);
+
 /// Allocate per active socket, bounded by each gateway's connection limit.
 /// The stack's 8 KiB defaults restrict WAN TCP windows and drop UDP bursts
 /// before the relay task can drain the receive queue.
@@ -409,7 +413,7 @@ impl Gateway {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break; };
-                        if clients.len() >= 256 { continue; }
+                        if clients.len() >= MAX_CLIENTS { continue; }
                         let (stacks, password) = (stacks.clone(), password.clone());
                         clients.spawn(async move { let _ = serve(socket, stacks, &password).await; });
                     }
@@ -689,13 +693,21 @@ async fn serve(mut socket: TcpStream, stacks: DualStack, password: &str) -> std:
                         relay.send_to(&output_v6[..count + 22], client).await?;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(120)) => break,
+                _ = tokio::time::sleep(udp_relay_idle(&sent)) => break,
             }
         }
     } else {
         socket.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     }
     Ok(())
+}
+
+fn udp_relay_idle(sent: &HashSet<SocketAddr>) -> Duration {
+    if !sent.is_empty() && sent.iter().all(|destination| destination.port() == 53) {
+        DNS_UDP_IDLE
+    } else {
+        UDP_IDLE
+    }
 }
 
 fn decode_udp(data: &[u8]) -> Option<(SocketAddr, &[u8])> {
@@ -1280,5 +1292,18 @@ mod tests {
         client.read_exact(&mut response).await.unwrap();
         assert_eq!(response, [1, 1]);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn gateway_udp_relay_idle_shortens_only_for_pure_dns_targets() {
+        assert_eq!(MAX_CLIENTS, 512);
+        let mut sent = HashSet::new();
+        assert_eq!(udp_relay_idle(&sent), UDP_IDLE);
+
+        sent.insert("1.1.1.1:53".parse().unwrap());
+        assert_eq!(udp_relay_idle(&sent), DNS_UDP_IDLE);
+
+        sent.insert("198.51.100.1:443".parse().unwrap());
+        assert_eq!(udp_relay_idle(&sent), UDP_IDLE);
     }
 }

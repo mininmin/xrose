@@ -27,11 +27,12 @@ use tokio_util::task::AbortOnDropHandle;
 
 const STACK_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const STACK_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1);
-const MAX_FLOWS: usize = 128;
+const MAX_FLOWS: usize = 512;
 const MAX_DATAGRAM: usize = 8192;
-const MAX_FRAGMENTS: usize = 32;
+const MAX_FRAGMENTS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_IDLE: Duration = Duration::from_secs(60);
+const DNS_UDP_IDLE: Duration = Duration::from_secs(5);
 const FRAGMENT_TTL: Duration = Duration::from_secs(10);
 
 type Input = (u32, Vec<u8>);
@@ -97,7 +98,7 @@ impl Gateway {
             return Err(Error::config("EasyTier 虚拟地址未就绪"));
         }
         bridge.validate()?;
-        let (input, packets) = mpsc::channel(128);
+        let (input, packets) = mpsc::channel(1024);
         peer.add_packet_process_pipeline(Box::new(Filter {
             input,
             address_v4,
@@ -473,7 +474,7 @@ fn make_exit_stack(
     let mut caps = smoltcp::phy::DeviceCapabilities::default();
     caps.medium = smoltcp::phy::Medium::Ip;
     caps.max_transmission_unit = 1280;
-    caps.max_burst_size = Some(8);
+    caps.max_burst_size = Some(64);
     let mut interface = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
     interface.random_seed = uuid::Uuid::new_v4().as_u128() as u64;
     let mut config = stack::NetConfig::new(interface, address, vec![gateway]);
@@ -489,8 +490,8 @@ fn make_exit_stack(
 }
 
 async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Receiver<Input>) {
-    let (input_v4, received_v4) = mpsc::channel(64);
-    let (output_v4, mut replies_v4) = mpsc::channel(64);
+    let (input_v4, received_v4) = mpsc::channel(512);
+    let (output_v4, mut replies_v4) = mpsc::channel(512);
     let net_v4 = make_exit_stack(
         smoltcp::wire::IpCidr::new(STACK_ADDRESS.into(), 32),
         STACK_ADDRESS.into(),
@@ -498,8 +499,8 @@ async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Rece
         output_v4,
     );
 
-    let (input_v6, received_v6) = mpsc::channel(64);
-    let (output_v6, mut replies_v6) = mpsc::channel(64);
+    let (input_v6, received_v6) = mpsc::channel(512);
+    let (output_v6, mut replies_v6) = mpsc::channel(512);
     let net_v6 = make_exit_stack(
         smoltcp::wire::IpCidr::new(STACK_ADDRESS_V6.into(), 128),
         STACK_ADDRESS_V6.into(),
@@ -697,6 +698,14 @@ async fn tcp(mut listener: stack::TcpListener, flow: Flow, bridge: ExitBridge) -
     tokio::io::copy_bidirectional(&mut source, &mut target).await?;
     Ok(())
 }
+fn udp_idle_timeout(destination: SocketAddr) -> Duration {
+    if destination.port() == 53 {
+        DNS_UDP_IDLE
+    } else {
+        UDP_IDLE
+    }
+}
+
 async fn udp(socket: stack::UdpSocket, flow: Flow, bridge: ExitBridge) -> io::Result<()> {
     let relay = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let control = TcpStream::connect(bridge.address()).await?;
@@ -713,6 +722,7 @@ async fn udp(socket: stack::UdpSocket, flow: Flow, bridge: ExitBridge) -> io::Re
     })
     .await
     .map_err(|_| failed())??;
+    let idle = udp_idle_timeout(flow.destination);
     let mut sent = [0; MAX_DATAGRAM];
     let mut received = [0; MAX_DATAGRAM];
     loop {
@@ -727,7 +737,7 @@ async fn udp(socket: stack::UdpSocket, flow: Flow, bridge: ExitBridge) -> io::Re
                 if source != AddrKind::Ip(flow.destination) { continue; }
                 socket.send_to(&received[..n], flow.source).await?;
             }
-            _ = tokio::time::sleep(UDP_IDLE) => break,
+            _ = tokio::time::sleep(idle) => break,
         }
     }
     Ok(())
@@ -1193,5 +1203,20 @@ mod tests {
         })
         .await
         .expect("TCP and fragmented UDP complete through the policy bridge");
+    }
+
+    #[test]
+    fn exit_flow_limits_and_dns_udp_idle_match_expectations() {
+        assert!(MAX_FLOWS >= 512);
+        assert!(MAX_FRAGMENTS >= 64);
+        assert_eq!(
+            udp_idle_timeout("1.1.1.1:53".parse().unwrap()),
+            DNS_UDP_IDLE
+        );
+        assert_eq!(
+            udp_idle_timeout("[2001:db8::53]:53".parse().unwrap()),
+            DNS_UDP_IDLE
+        );
+        assert_eq!(udp_idle_timeout("1.1.1.1:443".parse().unwrap()), UDP_IDLE);
     }
 }

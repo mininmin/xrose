@@ -198,6 +198,7 @@ pub fn mesh_runtime_model(
     }
     let mut tun = Inbound::new("mesh-system-tun", InboundKind::Tun, 0);
     tun.tun.mtu = 1280;
+    tun.tun.strict_route = settings.tun_strict_route;
     tun.sniff = false;
     effective.inbounds = vec![tun];
 
@@ -564,6 +565,17 @@ mod tests {
                         |rule| rule["ip_cidr"] == json!(["::/0"]) && rule["action"] == "reject"
                     ));
                     assert_ne!(compiled.json["route"]["final"], "direct");
+                    assert_eq!(compiled.json["dns"]["strategy"], "ipv4_only");
+                    let dns_rules = compiled.json["dns"]["rules"].as_array().unwrap();
+                    assert!(dns_rules.iter().any(|rule| {
+                        *rule
+                            == json!({
+                                "query_type": ["AAAA"],
+                                "action": "predefined",
+                                "rcode": "NOERROR",
+                                "answer": []
+                            })
+                    }));
                     let dns = compiled.json["dns"]["servers"]
                         .as_array()
                         .unwrap()
@@ -579,9 +591,77 @@ mod tests {
                         |rule| rule["ip"] == json!(["::/0"]) && rule["outboundTag"] == "block"
                     ));
                     assert_eq!(rules.last().unwrap()["outboundTag"], "node-fixture-exit");
+                    assert_eq!(compiled.json["dns"]["queryStrategy"], "UseIPv4");
                 }
             }
         }
+        // Private mesh DNS suffix rules must stay ahead of the AAAA predefined rule,
+        // and custom DNS server strategies must be clamped to IPv4-only.
+        let mut custom_model = model.clone();
+        custom_model.mesh_mode.dns = MeshDnsMode::Custom;
+        let mut custom = DnsServer::https("custom", "https://resolver.example/dns-query");
+        custom.domains = vec!["example.org".into()];
+        custom.strategy = Some("prefer_ipv6".into());
+        let mut fallback = DnsServer::udp("custom-fallback", "1.1.1.1");
+        fallback.strategy = Some("prefer_ipv6".into());
+        custom_model.dns.servers = vec![custom, fallback];
+        custom_model.dns.final_server = Some("custom-fallback".into());
+        let mut mesh_ctx = ctx.clone();
+        mesh_ctx.mesh.dns.push(crate::mesh::coexist::MeshDns {
+            suffix: "mesh.example".into(),
+            address: "100.100.100.100".into(),
+        });
+        let sb_custom = super::super::adapter_for(CoreKind::SingBox)
+            .compile(&custom_model, &settings, &mesh_ctx)
+            .unwrap();
+        let sb_rules = sb_custom.json["dns"]["rules"].as_array().unwrap();
+        let mesh_pos = sb_rules
+            .iter()
+            .position(|rule| rule["domain_suffix"] == json!(["mesh.example"]))
+            .unwrap();
+        let aaaa_pos = sb_rules
+            .iter()
+            .position(|rule| {
+                rule["query_type"] == json!(["AAAA"])
+                    && rule["action"] == "predefined"
+                    && rule["rcode"] == "NOERROR"
+            })
+            .unwrap();
+        assert!(mesh_pos < aaaa_pos);
+        assert!(sb_rules.iter().all(|rule| {
+            rule.get("strategy")
+                .is_none_or(|strategy| strategy == "ipv4_only")
+        }));
+        let xray_custom = super::super::adapter_for(CoreKind::Xray)
+            .compile(&custom_model, &settings, &mesh_ctx)
+            .unwrap();
+        assert_eq!(xray_custom.json["dns"]["queryStrategy"], "UseIPv4");
+        assert!(
+            xray_custom.json["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|server| {
+                    server
+                        .get("queryStrategy")
+                        .is_none_or(|strategy| strategy == "UseIPv4")
+                })
+        );
+
+        // When exit supports IPv6, do not emit the predefined AAAA rule.
+        let mut v6_ctx = ctx.clone();
+        v6_ctx.mesh_exit.as_mut().unwrap().ipv6 = true;
+        let sb_v6 = super::super::adapter_for(CoreKind::SingBox)
+            .compile(&model, &settings, &v6_ctx)
+            .unwrap();
+        assert!(
+            sb_v6.json["dns"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|rule| rule["action"] != "predefined")
+        );
+
         ctx.mesh_exit = None;
         assert!(
             super::super::adapter_for(CoreKind::SingBox)
@@ -800,5 +880,25 @@ mod tests {
                     .contains("blocked.example")
             );
         }
+    }
+
+    #[test]
+    fn mesh_runtime_model_respects_tun_strict_route() {
+        let (model, mut settings, ctx) = fixture();
+        let runtime = ctx.mesh_exit.as_ref().unwrap();
+        settings.tun_strict_route = false;
+        let (effective, effective_settings) =
+            mesh_runtime_model(&model, &settings, runtime).unwrap();
+        assert!(!effective.inbounds[0].tun.strict_route);
+        assert!(!effective_settings.tun_strict_route);
+
+        let compiled = super::super::adapter_for(CoreKind::SingBox)
+            .compile(&model, &settings, &ctx)
+            .unwrap();
+        assert_eq!(compiled.json["inbounds"][0]["strict_route"], false);
+
+        settings.tun_strict_route = true;
+        let (effective_true, _) = mesh_runtime_model(&model, &settings, runtime).unwrap();
+        assert!(effective_true.inbounds[0].tun.strict_route);
     }
 }

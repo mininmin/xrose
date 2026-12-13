@@ -304,11 +304,13 @@ fn collect_core_findings(
             suggestion: Some("请检查 DNS 服务器标签与最终服务器配置".into()),
         });
     }
-    let ctx = adapters::CompileContext::new(
+    let mut ctx = adapters::CompileContext::new(
         settings,
         service.paths().data_dir.clone(),
         service.paths().runtime_dir.clone(),
     );
+    ctx.mesh = service.core_manager().mesh_plan();
+    ctx.mesh_exit = service.core_manager().mesh_exit_runtime();
     match adapters::adapter_for(core).compile(model, settings, &ctx) {
         Ok(compiled) => {
             for warning in compiled.warnings {

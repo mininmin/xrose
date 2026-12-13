@@ -573,9 +573,23 @@ impl CoreAdapter for XrayAdapter {
             }
             dns_servers.push(fallback);
             dns_servers.extend(backups);
+            let ipv4_only =
+                ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6);
+            if ipv4_only {
+                for entry in &mut dns_servers {
+                    if entry.get("queryStrategy").is_some() {
+                        entry["queryStrategy"] = json!("UseIPv4");
+                    }
+                }
+            }
+            let query_strategy = if ipv4_only {
+                "UseIPv4"
+            } else {
+                xray_query_strategy(model.routing.domain_strategy)
+            };
             let mut dns = json!({
                 "servers": dns_servers,
-                "queryStrategy": xray_query_strategy(model.routing.domain_strategy)
+                "queryStrategy": query_strategy
             });
             if !model.dns.hosts.is_empty() {
                 dns["hosts"] = json!(model.dns.hosts);

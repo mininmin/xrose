@@ -1206,3 +1206,63 @@ fn ipc_end_to_end_owner_conflict_unavailable_and_stale_cursor() {
     drop(lease1);
     service.shutdown();
 }
+
+#[test]
+fn review_uses_live_mesh_exit_runtime_context() {
+    let (service, _dir) = make_service();
+    let mut exit_node =
+        crate::model::Node::new("Fixture mesh", Protocol::Socks, "127.0.0.1", 19081);
+    exit_node.id = "mesh-exit-fixture".into();
+    exit_node.credentials.username = Some("xrose".into());
+    exit_node.credentials.password = Some("fixture-secret-only".into());
+    service
+        .commit_model_change_domains(&ConfigSubdomain::ALL, |model| {
+            model.work_mode = crate::model::WorkMode::Mesh;
+            model.mesh_mode.target = Some(crate::model::MeshExitTarget {
+                profile_id: "fixture-network".into(),
+                peer_id: "fixture-peer".into(),
+                provider: MeshProvider::EasyTier,
+                name: "Fixture exit".into(),
+                address: "100.64.0.10".into(),
+                gateway_id: exit_node.id.clone(),
+            });
+            Ok(true)
+        })
+        .unwrap();
+    service
+        .core_manager()
+        .set_mesh_exit(Some(crate::adapters::MeshExitRuntime {
+            node: exit_node,
+            dns_address: Some("1.1.1.1:53".parse().unwrap()),
+            ipv6: false,
+            transport_process: None,
+        }));
+
+    let grant = service
+        .create_mcp_grant("Review", all_scopes(), all_components())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let active_id = service.snapshot().active_profile.unwrap();
+    let resp = dispatch(
+        &rt,
+        &service,
+        &grant.token,
+        "tool.review",
+        json!({
+            "uri": format!("xrose://local/profiles/{active_id}"),
+            "cores": ["sing_box"]
+        }),
+    );
+    assert!(resp.ok, "review should succeed: {:?}", resp.error);
+    let result = resp.result.unwrap();
+    let findings = result["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().all(|f| f["code"] != "compile_error"),
+        "expected no false compile_error when mesh_exit is active: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["code"] == "adapter_degradation"
+            && f["message"].as_str().is_some_and(|m| m.contains("IPv6"))),
+        "expected IPv6 degradation warning for IPv4-only exit: {findings:?}"
+    );
+}

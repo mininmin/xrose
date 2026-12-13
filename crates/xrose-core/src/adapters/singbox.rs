@@ -774,6 +774,8 @@ impl CoreAdapter for SingBoxAdapter {
         // --- DNS ---------------------------------------------------------
         let mut dns_section = Value::Null;
         if model.dns.enabled {
+            let ipv4_only =
+                ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6);
             let (dns, bootstrap_tag) = build_dns(
                 model,
                 &default_group,
@@ -781,6 +783,7 @@ impl CoreAdapter for SingBoxAdapter {
                 &compiled_rule_sets,
                 &mut warnings,
                 ctx.mesh_transport,
+                ipv4_only,
                 ctx.core_version.as_ref(),
             );
             dns_section = dns;
@@ -2588,6 +2591,7 @@ fn build_dns(
     compiled_rule_sets: &std::collections::BTreeSet<String>,
     warnings: &mut Vec<String>,
     mesh_transport: bool,
+    ipv4_only: bool,
     core_version: Option<&semver::Version>,
 ) -> (Value, String) {
     let mut servers: Vec<Value> = Vec::new();
@@ -2742,12 +2746,16 @@ fn build_dns(
         .find(|s| s.tag == final_tag && !s.is_fakeip())
         .and_then(|s| s.strategy.as_deref())
         .and_then(singbox_dns_strategy);
-    let strategy = match model.routing.domain_strategy {
-        DomainStrategy::PreferIpv4 | DomainStrategy::IpIfNonMatch | DomainStrategy::IpOnDemand => {
-            "prefer_ipv4"
+    let strategy = if ipv4_only {
+        "ipv4_only"
+    } else {
+        match model.routing.domain_strategy {
+            DomainStrategy::PreferIpv4
+            | DomainStrategy::IpIfNonMatch
+            | DomainStrategy::IpOnDemand => "prefer_ipv4",
+            DomainStrategy::PreferIpv6 => "prefer_ipv6",
+            DomainStrategy::AsIs => final_server_strategy.unwrap_or("prefer_ipv4"),
         }
-        DomainStrategy::PreferIpv6 => "prefer_ipv6",
-        DomainStrategy::AsIs => final_server_strategy.unwrap_or("prefer_ipv4"),
     };
 
     let filter_matchers = if fake_enabled {
@@ -2805,6 +2813,9 @@ fn build_dns(
             core_version,
             warnings,
         );
+        if ipv4_only && server_rule.get("strategy").is_some() {
+            server_rule["strategy"] = json!("ipv4_only");
+        }
         if fake_enabled && goes_through_proxy {
             if filter_matchers.is_empty() {
                 rules.push(dns_server_rule(&sets, &fake_tag));
@@ -2841,6 +2852,20 @@ fn build_dns(
             rules.push(rule);
         }
         rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": fake_tag}));
+    }
+
+    if ipv4_only {
+        // Return local NODATA for AAAA queries ahead of internet DNS rules while
+        // keeping private mesh DNS suffix rules (prepended later) unaffected.
+        rules.insert(
+            0,
+            json!({
+                "query_type": ["AAAA"],
+                "action": "predefined",
+                "rcode": "NOERROR",
+                "answer": []
+            }),
+        );
     }
 
     let mut dns = json!({
