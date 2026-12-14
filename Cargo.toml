@@ -7,25 +7,25 @@ exclude = [".probe", ".probe2"]
 version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-rust-version = "1.95"
+rust-version = "1.100"
 
 [workspace.dependencies]
-gpui-kit = "0.11.0"
-gpui-base = "0.11.0"
+gpui-kit = "1.0.0"
+gpui-base = "1.0.0"
 freedesktop-icons = "0.4"
 freedesktop-desktop-entry = { version = "0.8", default-features = false }
-resvg = { version = "0.46", default-features = false }
-netdev = "0.31"
-system-configuration = "0.7"
+resvg = { version = "0.49", default-features = false }
+netdev = "0.48"
+system-configuration = "0.8"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 gethostname = "1.1"
-hickory-proto = "0.25"
+hickory-proto = "0.26"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 async-trait = "0.1"
 async-socks5 = "0.6"
 tokio-smoltcp = "0.7"
-smoltcp = { version = "0.14", default-features = false, features = ["proto-ipv4", "proto-ipv4-fragmentation", "proto-ipv6", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-16"] }
+smoltcp = { version = "0.14", default-features = false, features = ["proto-ipv4", "proto-ipv4-fragmentation", "proto-ipv6", "fragmentation-buffer-size-65536", "reassembly-buffer-size-65536", "reassembly-buffer-count-16"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 socket2 = "0.6"
 anyhow = "1"
@@ -34,7 +34,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "sync", "time", "net", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls-no-provider", "socks", "gzip", "brotli", "deflate"] }
 futures-util = "0.3"
 base64 = "0.23"
 sha2 = "0.11"
@@ -45,9 +45,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.13"
 directories = "6"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 psl = "2"
-zip = { version = "9.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
 fs2 = "0.4"
@@ -61,13 +61,14 @@ semver = "1"
 quircs = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 x11rb = { version = "0.13", features = ["randr", "shape", "xfixes", "xinput"] }
-xcap = "0.9.8"
+xcap = "0.10"
 cc = "1"
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 interprocess = "2"
 bytes = "1"
 tempfile = "3"
-easytier = { git = "https://github.com/EasyTier/EasyTier", rev = "8428a89d2dabc94c97d370ec607c6ca142473626" }
+easytier = { git = "https://github.com/EasyTier/EasyTier", rev = "0d9c52b169dc2112687ddefcf571cd01d383193c" }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "0d9c52b169dc2112687ddefcf571cd01d383193c" }
 ipnet = { version = "2", features = ["serde"] }
 prost = "0.14"
 tonic = { version = "0.14", features = ["transport"] }
@@ -77,11 +78,17 @@ raw-window-handle = "0.6"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-ksni = { version = "0.3.7", features = ["blocking"] }
-notify-rust = "4.11"
+ksni = { version = "0.3.9", features = ["blocking"] }
+notify-rust = "4.19"
 block = "0.1.6"
-winreg = "0.55"
-rmcp = { version = "3.13.0", default-features = false, features = ["server", "transport-io"] }
+winreg = "0.56"
+rmcp = { version = "3.14", default-features = false, features = ["server", "transport-io"] }
+smallvec = "1"
+env_logger = "0.11"
+embed-resource = "3"
+cocoa = "0.25"
+objc = "0.2"
+windows-sys = "0.59"
 
 # `block` 0.1.6 declares an uninhabited `static`, which newer rustc releases
 # report as a future incompatibility. The vendored copy fixes the type only;
@@ -89,16 +96,16 @@ rmcp = { version = "3.13.0", default-features = false, features = ["server", "tr
 [patch.crates-io]
 block = { path = "vendor/block" }
 # Apply the Windows font-size adjustment once when resolving inherited text styles.
-gpui-pre = { path = "vendor/gpui-pre" }
+gpui = { path = "vendor/gpui" }
 # The Windows backend selects Natural Symmetric for glyph rasterization.
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
 [profile.dev]
 # 精简开发环境下的 PDB 调试信息：仅保留行号，大幅减小 PDB 体积并大幅加速链接
 debug = 1
 
 # Keep interactive layout and frame rendering fast in local debug builds.
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 2
 
 [profile.dev.package.taffy]

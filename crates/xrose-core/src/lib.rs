@@ -35,3 +35,23 @@ pub use error::{Error, Result};
 pub use model::AppModel;
 pub use service::AppService;
 pub use settings::Settings;
+
+/// Returns the `ring`-backed `rustls` crypto provider.
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    tokio_rustls::rustls::crypto::ring::default_provider()
+}
+
+/// Ensures the process-wide `rustls` crypto provider defaults to `ring`.
+pub(crate) fn install_rustls_ring_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = ring_crypto_provider().install_default();
+    });
+}
+
+/// Returns a `reqwest::ClientBuilder` after installing `ring` as the default `rustls` provider.
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    install_rustls_ring_provider();
+    reqwest::Client::builder()
+}

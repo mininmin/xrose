@@ -513,7 +513,7 @@ pub(crate) fn probe_client_with_timeout(
     let total_timeout = connect_timeout
         .saturating_add(Duration::from_secs(10))
         .max(Duration::from_secs(15));
-    Ok(reqwest::Client::builder()
+    Ok(crate::http_client_builder()
         .no_proxy()
         .proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))?)
         .redirect(reqwest::redirect::Policy::none())

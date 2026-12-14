@@ -16,8 +16,8 @@ chrono.workspace = true
 tokio.workspace = true
 image.workspace = true
 quircs.workspace = true
-smallvec = "1"
-env_logger = "0.11"
+smallvec.workspace = true
+env_logger.workspace = true
 parking_lot.workspace = true
 raw-window-handle.workspace = true
 
@@ -26,11 +26,11 @@ qrcode.workspace = true
 
 [build-dependencies]
 cc.workspace = true
-embed-resource = "3"
+embed-resource.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = "0.25"
-objc = "0.2"
+cocoa.workspace = true
+objc.workspace = true
 block.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
@@ -39,7 +39,7 @@ notify-rust.workspace = true
 [target.'cfg(windows)'.dependencies]
 xcap = { workspace = true, features = ["wgc"] }
 winreg.workspace = true
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",

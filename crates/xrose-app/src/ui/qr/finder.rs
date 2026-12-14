@@ -142,7 +142,17 @@ impl AppView {
                 });
             }))),
         });
-        for (id, bounds, visible_bottom, target) in platform::overlays(cx) {
+        let overlays = platform::overlays(cx);
+        if overlays.is_empty() {
+            session.finish(
+                Err(("无法获取当前屏幕", "The current display is unavailable.")),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let mut pending = Vec::with_capacity(overlays.len());
+        for (id, bounds, visible_bottom, target) in overlays {
             let status_bottom = (bounds.bottom() - visible_bottom).max(px(0.))
                 + (bounds.size.height * 0.12).clamp(px(PAGE_PAD), px(6. * PAGE_PAD));
             let shared = session.clone();
@@ -167,7 +177,7 @@ impl AppView {
                 window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             };
-            let opened = cx.open_window(options, move |window, cx| {
+            pending.push(cx.open_window(options, move |window, cx| {
                 cx.new(|cx| {
                     let input = DesktopInput::new(window, id);
                     let focus = cx.focus_handle();
@@ -252,27 +262,36 @@ impl AppView {
                         opened: now,
                     }
                 })
-            });
-            match opened {
-                Ok(handle) => session.windows.borrow_mut().push(handle.into()),
-                Err(_) => {
-                    session.finish(
-                        Err((
-                            "无法打开全屏取景器，请重试",
-                            "Could not open the viewfinder. Try again.",
-                        )),
-                        cx,
-                    );
-                    break;
+            }));
+        }
+        cx.spawn(async move |_, cx| {
+            for opened in pending {
+                match opened.await {
+                    Ok(handle) => {
+                        if session.finish.borrow().is_none() {
+                            cx.update(|cx| {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            });
+                        } else {
+                            session.windows.borrow_mut().push(handle.into());
+                        }
+                    }
+                    Err(_) => {
+                        cx.update(|cx| {
+                            session.finish(
+                                Err((
+                                    "无法打开全屏取景器，请重试",
+                                    "Could not open the viewfinder. Try again.",
+                                )),
+                                cx,
+                            );
+                        });
+                        break;
+                    }
                 }
             }
-        }
-        if session.windows.borrow().is_empty() {
-            session.finish(
-                Err(("无法获取当前屏幕", "The current display is unavailable.")),
-                cx,
-            );
-        }
+        })
+        .detach();
         cx.notify();
     }
 }

@@ -15,7 +15,7 @@ use crate::{
 };
 use futures_util::{StreamExt, future::join_all, stream};
 use hickory_proto::{
-    op::{Message, MessageType, Query, ResponseCode},
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{Name, RecordType},
 };
 use tokio::{
@@ -307,11 +307,9 @@ async fn query(source: &Resolver, host: &str, ty: RecordType) -> Result<Vec<IpAd
     let mut name = Name::from_ascii(host).map_err(|_| Error::config("请输入有效域名"))?;
     name.set_fqdn(true);
     let id = uuid::Uuid::new_v4().as_u128() as u16;
-    let mut request = Message::new();
-    request
-        .set_id(id)
-        .set_recursion_desired(true)
-        .add_query(Query::query(name, ty));
+    let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+    request.metadata.recursion_desired = true;
+    request.add_query(Query::query(name, ty));
     let bytes = request
         .to_vec()
         .map_err(|_| Error::other("无法构建 DNS 查询"))?;
@@ -355,7 +353,7 @@ async fn query(source: &Resolver, host: &str, ty: RecordType) -> Result<Vec<IpAd
             buf
         }
         Resolver::Server(s, proxy) if s.server_type == DnsServerType::Https => {
-            let mut builder = reqwest::Client::builder()
+            let mut builder = crate::http_client_builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
             if s.requires_proxy() {
@@ -410,7 +408,7 @@ async fn query(source: &Resolver, host: &str, ty: RecordType) -> Result<Vec<IpAd
                 let mut buf = vec![0; 65535];
                 let n = socket.recv(&mut buf).await?;
                 buf.truncate(n);
-                if Message::from_vec(&buf).is_ok_and(|m| m.id() == id && m.truncated()) {
+                if Message::from_vec(&buf).is_ok_and(|m| m.id == id && m.truncation) {
                     stream_query(TcpStream::connect(addr).await?, &bytes).await?
                 } else {
                     buf
@@ -420,7 +418,7 @@ async fn query(source: &Resolver, host: &str, ty: RecordType) -> Result<Vec<IpAd
                     webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
                 );
                 let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    crate::ring_crypto_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| Error::other("初始化 TLS 失败"))?
@@ -472,23 +470,20 @@ async fn stream_query(
 
 fn answers(request: &Message, packet: &[u8]) -> Result<Vec<IpAddr>> {
     let message = Message::from_vec(packet).map_err(|_| Error::other("DNS 响应格式无效"))?;
-    if message.message_type() != MessageType::Response
-        || message.id() != request.id()
-        || message.queries() != request.queries()
+    if message.message_type != MessageType::Response
+        || message.id != request.id
+        || message.queries != request.queries
     {
         return Err(Error::other("DNS 回复与查询不匹配"));
     }
-    if message.response_code() != ResponseCode::NoError {
-        return Err(Error::other(format!(
-            "DNS 返回 {}",
-            message.response_code()
-        )));
+    if message.response_code != ResponseCode::NoError {
+        return Err(Error::other(format!("DNS 返回 {}", message.response_code)));
     }
     Ok(message
-        .answers()
+        .answers
         .iter()
-        .filter(|r| r.record_type() == request.queries()[0].query_type())
-        .filter_map(|r| r.data().ip_addr())
+        .filter(|r| r.record_type() == request.queries[0].query_type())
+        .filter_map(|r| r.data.ip_addr())
         .collect())
 }
 
@@ -566,9 +561,9 @@ mod tests {
             for _ in 0..2 {
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
                 let mut message = Message::from_vec(&buf[..n]).unwrap();
-                let question = message.queries()[0].clone();
+                let question = message.queries[0].clone();
                 seen.insert(question.query_type());
-                message.set_message_type(MessageType::Response);
+                message.metadata.message_type = MessageType::Response;
                 if question.query_type() == RecordType::A {
                     message.add_answer(Record::from_rdata(
                         question.name().clone(),
@@ -597,19 +592,16 @@ mod tests {
     #[test]
     fn validates_query_identity_and_reads_wire_answer() {
         let name = Name::from_ascii("example.org.").unwrap();
-        let mut request = Message::new();
-        request
-            .set_id(12)
-            .add_query(Query::query(name.clone(), RecordType::A));
+        let mut request = Message::new(12, MessageType::Query, OpCode::Query);
+        request.add_query(Query::query(name.clone(), RecordType::A));
         let mut response = request.clone();
-        response
-            .set_message_type(MessageType::Response)
-            .add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 3))));
+        response.metadata.message_type = MessageType::Response;
+        response.add_answer(Record::from_rdata(name, 60, RData::A(A::new(192, 0, 2, 3))));
         assert_eq!(
             answers(&request, &response.to_vec().unwrap()).unwrap(),
             vec![IpAddr::from([192, 0, 2, 3])]
         );
-        response.set_id(13);
+        response.metadata.id = 13;
         assert!(answers(&request, &response.to_vec().unwrap()).is_err());
     }
 }

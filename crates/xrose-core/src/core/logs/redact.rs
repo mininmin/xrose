@@ -240,10 +240,12 @@ impl RedactionRules {
             && mesh.easytier.vpn_portal.enabled
             && !mesh.network_name.is_empty()
         {
-            use base64::{Engine, prelude::BASE64_STANDARD};
-            let seed = format!("{}{}", mesh.network_name, mesh.network_secret.0);
-            let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(&seed, &seed);
-            self.secret(&BASE64_STANDARD.encode(wg.peer_secret_key()));
+            let keys = crate::mesh::easytier::derive_vpn_portal_keys(
+                &mesh.network_name,
+                &mesh.network_secret.0,
+            );
+            self.secret(&keys.server_private_b64);
+            self.secret(&keys.client_private_b64);
         }
         self.secret(&mesh.tailscale.auth_key.0);
         self.secret(&mesh.tailscale.control_proxy.0);
@@ -612,11 +614,8 @@ mod tests {
 
     #[test]
     fn redacts_easytier_secure_mode_acl_and_vpn_portal_secrets() {
-        use base64::{Engine, prelude::BASE64_STANDARD};
         let priv_key = crate::mesh::generate_x25519_private_key().unwrap();
-        let portal_seed = "portal-netportal-net-secret";
-        let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(portal_seed, portal_seed);
-        let portal_client_key = BASE64_STANDARD.encode(wg.peer_secret_key());
+        let keys = crate::mesh::easytier::derive_vpn_portal_keys("portal-net", "portal-net-secret");
 
         let mut rules = RedactionRules::default();
         rules.mesh_profile(&MeshProfile {
@@ -648,12 +647,14 @@ mod tests {
         });
         let r = rules.build().unwrap();
         let raw = format!(
-            "priv={priv_key} acl=acl-group-fixture-secret wg={portal_client_key} ep=203.0.113.15:22022"
+            "priv={priv_key} acl=acl-group-fixture-secret srv={} wg={} ep=203.0.113.15:22022",
+            keys.server_private_b64, keys.client_private_b64
         );
         let out = r.message(&raw);
         assert!(!out.contains(&priv_key));
         assert!(!out.contains("acl-group-fixture-secret"));
-        assert!(!out.contains(&portal_client_key));
+        assert!(!out.contains(&keys.server_private_b64));
+        assert!(!out.contains(&keys.client_private_b64));
         assert!(!out.contains("203.0.113.15"));
     }
 }

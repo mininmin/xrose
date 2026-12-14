@@ -31,13 +31,13 @@ pub fn configure() {
                 candidates.extend(
                     revisions
                         .flatten()
-                        .filter(|r| r.file_name().to_string_lossy().starts_with("8428a89"))
+                        .filter(|r| r.file_name().to_string_lossy().starts_with("0d9c52b"))
                         .map(|r| r.path()),
                 );
             }
         }
     }
-    let native=candidates.into_iter().map(|r|r.join("easytier/third_party").join(arch)).find(|p|p.join("Packet.lib").is_file()).expect("Pinned EasyTier native libraries not found. Run cargo fetch --locked, or set XROSE_EASYTIER_SOURCE to the v2.6.4 source root.");
+    let native=candidates.into_iter().map(|r|r.join("easytier/third_party").join(arch)).find(|p|p.join("Packet.lib").is_file()).expect("Pinned EasyTier native libraries not found. Run cargo fetch --locked, or set XROSE_EASYTIER_SOURCE to the v2.7.1 source root.");
     println!("cargo:rustc-link-search=native={}", native.display());
     // Windows' normal adapter enumeration does not use Packet.dll. Delay loading
     // keeps the optional pnet fallback out of GUI startup; no Npcap DLL is shipped.

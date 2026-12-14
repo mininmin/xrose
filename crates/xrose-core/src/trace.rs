@@ -1392,7 +1392,7 @@ async fn http_test(
             clash: None,
         };
     };
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::http_client_builder()
         .timeout(Duration::from_secs(12))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1643,13 +1643,12 @@ fn protocol_uses_lazy_tcp_dial(protocol: Protocol) -> bool {
 
 fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "初始化 TLS 客户端失败".to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "初始化 TLS 客户端失败".to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

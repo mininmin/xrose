@@ -124,7 +124,7 @@ pub fn derive_x25519_public_key(private_key_b64: &str) -> crate::Result<String> 
     if trimmed.is_empty() {
         return Err(crate::Error::config("安全模式 X25519 私钥不能为空"));
     }
-    let processed = easytier::common::config::process_secure_mode_cfg(
+    let processed = easytier_core::config::normalize_secure_mode_config(
         easytier::proto::common::SecureModeConfig {
             enabled: true,
             local_private_key: Some(trimmed.to_string()),
@@ -138,7 +138,7 @@ pub fn derive_x25519_public_key(private_key_b64: &str) -> crate::Result<String> 
 }
 
 pub fn generate_x25519_private_key() -> crate::Result<String> {
-    let processed = easytier::common::config::process_secure_mode_cfg(
+    let processed = easytier_core::config::normalize_secure_mode_config(
         easytier::proto::common::SecureModeConfig {
             enabled: true,
             local_private_key: None,

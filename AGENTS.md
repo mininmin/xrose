@@ -59,8 +59,8 @@ Xrose 是 Project Xristina 旗下的 Xray / sing-box 跨平台桌面客户端，
 - Windows：GUI 进程完整性级别须不低于 shell，否则 `Shell_NotifyIconW` 失败；若工作区目录带 Low 完整性标签，用 `icacls <workspace> /setintegritylevel (OI)(CI)M` 恢复。
 - Windows：`build.rs` 将图标嵌入为资源 ID 1，并把主线程栈提升至 16 MiB，修改构建时两者都要保留。
 - `objc` 宏依赖 `crates/xrose-app/Cargo.toml` 中 `[lints.rust]` 的 `cfg(feature = "cargo-clippy")` 条目；不得整体放行 `unexpected_cfgs`。
-- `vendor/block`（`block 0.1.6` 静态类型修复）及 `vendor/gpui-pre`、`vendor/gpui-pre-windows`（Windows 字号与 DirectWrite 渲染、触摸、原生拖放、层表面与列表高度提示等本地修复）通过 `[patch.crates-io]` 引入。
-- `gpui-pre 0.3.14` 起上游路径渲染改为按 tile 渲染（`PaintedPath::tile_count` + `D32_FLOAT` 深度模板），`directx_renderer.rs` 不再包含 `path_intermediate_texture`；不得重新引入按窗口分配的 MSAA 路径中间纹理。
+- `vendor/block`（`block 0.1.6` 静态类型修复）及 `vendor/gpui`、`vendor/gpui_platform_windows`（Windows 字号与 DirectWrite 渲染、触摸、原生拖放、层表面与列表高度提示等本地修复）通过 `[patch.crates-io]` 引入。
+- `gpui 0.3`（源自上游按 tile 渲染路径：`PaintedPath::tile_count` + `D32_FLOAT` 深度模板）下 `directx_renderer.rs` 不包含 `path_intermediate_texture`；不得重新引入按窗口分配的 MSAA 路径中间纹理。
 - 注册表、`networksetup`、GNOME/KDE 等平台代码主要在 Linux 上验证过；声称平台修复有效前，先运行 `xrose-cli doctor` / `check`。
 
 ## 修改入口

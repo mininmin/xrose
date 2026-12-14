@@ -40,8 +40,8 @@ pub const EASYTIER_DNS_ADDRESS: &str = if cfg!(target_os = "macos") {
 } else {
     "127.0.0.154"
 };
-pub const EASYTIER_VERSION: &str = "2.6.4";
-pub const TAILSCALE_CORE_VERSION: &str = "1.14.4";
+pub const EASYTIER_VERSION: &str = "2.7.1";
+pub const TAILSCALE_CORE_VERSION: &str = "1.14.9";
 pub const TAILSCALE_TUN_ADDRESS: &str = "10.255.253.1/30";
 pub const TAILSCALE_TUN_NETWORK: &str = "10.255.253.0/30";
 pub const TAILSCALE_TUN_IPV6_ADDRESS: &str = "fdfe:dcba:9877::1/126";

@@ -16,28 +16,28 @@ use tonic_prost::ProstCodec;
 pub(crate) fn release() -> Result<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok((
-            "sing-box-1.14.4-windows-amd64.zip",
-            "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df",
+            "sing-box-1.14.9-windows-amd64.zip",
+            "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1",
         )),
         ("windows", "aarch64") => Ok((
-            "sing-box-1.14.4-windows-arm64.zip",
-            "8cd0a4d0cd8cd480be5731ac31f17038969a42d12add9feb6e031fd43d85bbae",
+            "sing-box-1.14.9-windows-arm64.zip",
+            "6b7e7f617d02b80d62ea6c8feac940cfa476fd6c3006d75365caa38014a07d2d",
         )),
         ("macos", "x86_64") => Ok((
-            "sing-box-1.14.4-darwin-amd64.tar.gz",
-            "eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25",
+            "sing-box-1.14.9-darwin-amd64.tar.gz",
+            "fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6",
         )),
         ("macos", "aarch64") => Ok((
-            "sing-box-1.14.4-darwin-arm64.tar.gz",
-            "0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838",
+            "sing-box-1.14.9-darwin-arm64.tar.gz",
+            "eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5",
         )),
         ("linux", "x86_64") => Ok((
-            "sing-box-1.14.4-linux-amd64.tar.gz",
-            "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968",
+            "sing-box-1.14.9-linux-amd64.tar.gz",
+            "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
         )),
         ("linux", "aarch64") => Ok((
-            "sing-box-1.14.4-linux-arm64.tar.gz",
-            "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26",
+            "sing-box-1.14.9-linux-arm64.tar.gz",
+            "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
         )),
         _ => Err(Error::binary(
             "Tailscale 组网组件支持 Windows、macOS、Linux 的 x64/ARM64 平台",
@@ -47,7 +47,7 @@ pub(crate) fn release() -> Result<(&'static str, &'static str)> {
 
 pub fn archive_path(paths: &crate::paths::AppPaths) -> PathBuf {
     paths.data_dir.join("mesh-binaries").join(if cfg!(windows) {
-        "sing-box-1.14.4.zip"
+        "sing-box-1.14.9.zip"
     } else {
         release().map(|r| r.0).unwrap_or("unsupported")
     })
@@ -71,7 +71,7 @@ pub async fn install(
     let client = network.client(std::time::Duration::from_secs(180))?;
     let response = client
         .get(format!(
-            "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/{asset}"
+            "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/{asset}"
         ))
         .send()
         .await?
@@ -344,7 +344,7 @@ pub async fn check_api(paths: &crate::paths::AppPaths) -> Result<()> {
     }
 }
 
-// Wire field numbers are pinned to sing-box v1.14.4 daemon/started_service.proto.
+// Wire field numbers are pinned to sing-box v1.14.9 daemon/started_service.proto.
 // Unknown fields are intentionally ignored for forward-compatible reads.
 #[derive(Clone, PartialEq, Message)]
 struct Empty {}

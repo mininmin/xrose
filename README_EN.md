@@ -215,7 +215,7 @@ Current release builds are not signed with commercial code-signing certificates,
 <details>
 <summary>Build from Source</summary>
 
-- **Requirements**: Rust 1.95+ on Windows, macOS, or Linux desktop.
+- **Requirements**: Rust 1.100+ on Windows, macOS, or Linux desktop.
 - **Linux dependencies**: GTK3, `libxkbcommon`, and `wayland-client` (or X11) development packages; screen QR scanning additionally requires Clang, PipeWire, XCB, XRandR, D-Bus, GBM, and EGL development headers.
 - **macOS app bundle**: Run `scripts/build-macos.sh -r --open` to build, install, and launch `Xrose.app` (launch from the app bundle when testing notifications or screen recording permissions).
 - **Windows build**: See [Mesh Documentation · Windows Build](docs/MESH.md#windows-构建).

@@ -79,7 +79,7 @@
 ### 协议与 TUN 适配说明
 
 - **AnyTLS / ShadowTLS / NaiveProxy / WireGuard**：AnyTLS、ShadowTLS v3、NaiveProxy、SSH 与 Tor 字段依据 sing-box 1.12–1.15 文档生成与降级；WireGuard 依据 [sing-box endpoint](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) 与 [Xray 出站文档](https://xtls.github.io/en/config/outbounds/wireguard.html)，`Credentials.wireguard` 随配置加密保存，`NodeDraft` 统一校验密钥长度与地址格式。
-- **OpenVPN / OpenConnect**：依据 sing-box 1.14.4 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
+- **OpenVPN / OpenConnect**：依据 sing-box 1.14.9 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
 - **Xray TUN 与原生扩展**：依据 [Xray TUN 文档](https://xtls.github.io/en/config/inbounds/tun.html) 与 [v26.6.27 定义](https://github.com/XTLS/Xray-core/blob/v26.6.27/infra/conf/tun.go)，通过 CIDR 差集排除用户与组网网段（含回环 MagicDNS 解析器地址），DNS 劫持规则先于 LAN 绕过并将系统解析器替换为显式上游以防回环；原生 Hysteria2、HTTPUpgrade、XHTTP、mKCP、Finalmask 与 26.9.9+ VLESS Encryption/明文防护按能力与版本生成并校验；Linux/macOS 不自动接管系统 DNS，Windows 配置 TUN 接口 DNS。
 
 ## 4. 出站组、节点切换与测速
@@ -105,7 +105,7 @@
 
 组网层独立于 `CoreKind`，由 `mesh::MeshProfile` 表达身份、入口、出口、子网与端口转发意图，`MeshController` 经带协议版本（`PROTOCOL_VERSION = 3`）与调用者鉴权的助手 IPC 管理会话。视图模型（`EasyTierOptionsView` / `TailscaleOptionsView`）与日志脱敏规则会剥离或遮罩 X25519 私钥、ACL 分组密钥、WireGuard 门户私钥、Tailscale Auth Key 与控制面代理凭据。
 
-- **双后端运行**：EasyTier 2.6.4 静态库在 `--mesh-worker` 中初始化，支持自定义多协议监听/公网映射、WireGuard VPN 门户（`WgConfig::new_for_portal` 客户端导出）、嵌入式 `MagicDnsServer`（`127.0.0.154:53` / macOS `127.0.0.1:53`）、Zstd 压缩、多种加密算法、静态 IPv6 与系统路由下发、X25519 安全模式、ACL v1 与中继策略；Tailscale 使用固定 sing-box 1.14.4 子进程与鉴权 gRPC，通过用户态 endpoint + 专用 TUN 实现，支持 Auth Key、临时节点、标签、SSH 服务端、Taildrop、WireGuard 监听、Peer Relay、控制面/DERP 代理与增量状态导出，仅将批准路由写入 `route_address` 并为当前 tailnet 后缀设置带归属记录的 DNS（Windows NRPT / macOS `/etc/resolver` / Linux `systemd-resolved`）。
+- **双后端运行**：EasyTier 2.7.1 静态库在 `--mesh-worker` 中初始化，支持自定义多协议监听/公网映射、WireGuard VPN 门户（`WgConfig::new_for_portal` 结合 HKDF-SHA256 派生 `"default"` 客户端私钥导出）、嵌入式 `MagicDnsServer`（`127.0.0.154:53` / macOS `127.0.0.1:53`）、Zstd 压缩、多种加密算法、静态 IPv6 与系统路由下发、X25519 安全模式、ACL v1 与中继策略；Tailscale 使用固定 sing-box 1.14.9 子进程与鉴权 gRPC，通过用户态 endpoint + 专用 TUN 实现，支持 Auth Key、临时节点、标签、SSH 服务端、Taildrop、WireGuard 监听、Peer Relay、控制面/DERP 代理与增量状态导出，仅将批准路由写入 `route_address` 并为当前 tailnet 后缀设置带归属记录的 DNS（Windows NRPT / macOS `/etc/resolver` / Linux `systemd-resolved`）。
 - **双向端口转发**（组网协议 v9+ / 助手 `v3`）：服务将「本机 → 组网」与「组网 → 本机」统一为 `ForwardRules` 在线更新事务，先由工作进程校验并热更新监听，再落库持久化，失败自动回滚。EasyTier 与 Tailscale 均在已分配的虚拟 IPv4/IPv6 地址上接收服务转发。
 - **自动重连与出口选择**：重连监控（`service/mesh_reconnect.rs`）在提权助手恢复后按网络类型串行恢复会话并重新校验共存路由。`service/mesh_mode.rs` 使用临时组网配置选择系统出口，在组网与 TUN 启动成功后提交工作模式与目标；失败恢复原会话，退出组网模式时恢复已保存的分流出口与代理设置。系统出口选择不修改出站组成员或选择。
 - **远端出口分流与遥测**：`service/mesh_gateway.rs` 为 `ExitRoutingMode::Rules` 启动独立内核进程，将活动配置按代理模式编译，使用随机认证的回环 SOCKS 入站，隔离 TUN、系统代理、PAC 与 API 端口。EasyTier 通过用户态 IPv4/IPv6 双栈 `tokio-smoltcp` 网关转发（`easytier_exit` 与 `easytier_gateway`），Tailscale 通过端点路由接入；远端主机处于直连或组网模式时，出口服务仍按自己的策略运行。工作进程同时汇总双后端对端遥测（P2P/中继路径、隧道协议、端点、中继区域、延迟、丢包率、NAT 类型与收发字节）。

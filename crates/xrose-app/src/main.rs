@@ -155,17 +155,16 @@ fn main() {
                 tray::queue_command(tray::TrayCommand::TogglePopup);
             }
             window_effects::make_surface_translucent(cx);
-            let mut main = match main_window::MainWindow::new(&app_service, cx) {
-                Ok(main) => main,
-                Err(err) => {
-                    eprintln!("无法打开窗口：{err}");
-                    cx.quit();
-                    return;
-                }
-            };
-            tray::setup_platform_window();
+            let mut main = main_window::MainWindow::new(&app_service, cx);
             let service_for_loop = app_service.clone();
             cx.spawn(async move |cx| {
+                if let Err(err) = main.open(cx).await {
+                    eprintln!("无法打开窗口：{err}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                tray::setup_platform_window();
+                cx.update(|cx| cx.activate(true));
                 let mut macos_configured = false;
                 if start_minimized {
                     cx.update(|cx| main.minimize(cx));
@@ -196,11 +195,9 @@ fn main() {
                     let command = cx.update(|cx| tray.tick(&service_for_loop, cx));
                     if let Some(command) = command {
                         if let Some(target) = show_target(command) {
-                            cx.update(|cx| {
-                                main.show(target, cx);
-                                #[cfg(target_os = "linux")]
-                                tray.dismiss_popup(cx);
-                            });
+                            main.show(target, cx).await;
+                            #[cfg(target_os = "linux")]
+                            cx.update(|cx| tray.dismiss_popup(cx));
                         } else {
                             match command {
                                 #[cfg(target_os = "linux")]
@@ -209,7 +206,7 @@ fn main() {
                                 }
                                 #[cfg(target_os = "linux")]
                                 tray::TrayCommand::TrayUnavailable => {
-                                    cx.update(|cx| main.restore_if_hidden(cx));
+                                    main.restore_if_hidden(cx).await;
                                 }
                                 tray::TrayCommand::ShowWindow
                                 | tray::TrayCommand::ShowFailedConnections
@@ -238,7 +235,6 @@ fn main() {
                 }
             })
             .detach();
-            cx.activate(true);
         });
 
     service.shutdown();

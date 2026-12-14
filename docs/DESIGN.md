@@ -9,7 +9,7 @@
 3. 不要发明新样式。先复用 §5 的组件；缺组件时先提议（Problem / 已有组件为何不够 / 用到的 token），再实现。
 4. 颜色、间距、圆角、字号只能引用 token。组件代码里出现裸 hex / 魔法数字即不合格。
 5. 截图与本文冲突时，不要静默二选一：在 PR 说明里写出冲突点。
-6. 文中 CSS 变量为对实现的映射：§3 的数值取自 `ui/theme.rs`、`ui/widgets.rs`、`window_effects.rs` 与 gpui-kit 0.11.0 默认主题；与实现冲突时以源码为准。
+6. 文中 CSS 变量为对实现的映射：§3 的数值取自 `ui/theme.rs`、`ui/widgets.rs`、`window_effects.rs` 与 gpui-kit 1.0.0 默认主题；与实现冲突时以源码为准。
 
 ---
 
@@ -41,7 +41,7 @@ Xrose：桌面端代理客户端 GUI，内核可选 sing-box / Xray。页面：�
 
 ### 3.1 颜色（取自当前实现）
 
-来源：`crates/xrose-app/src/ui/theme.rs`（`Palette`、`interaction()`、`interaction_tint()`）与 `window_effects.rs::make_surface_translucent`（覆盖 gpui-kit 主题）。颜色以 HSL 定义，下列 hex 为换算值（±1）。未覆盖的 token 直接取 gpui-kit 0.11.0（gpui-component `default-theme.json`，neutral / Tailwind 色阶）。
+来源：`crates/xrose-app/src/ui/theme.rs`（`Palette`、`interaction()`、`interaction_tint()`）与 `window_effects.rs::make_surface_translucent`（覆盖 gpui-kit 主题）。颜色以 HSL 定义，下列 hex 为换算值（±1）。未覆盖的 token 直接取 gpui-kit 1.0.0（gpui-component `default-theme.json`，neutral / Tailwind 色阶）。
 
 ```css
 :root {
@@ -128,7 +128,7 @@ Xrose：桌面端代理客户端 GUI，内核可选 sing-box / Xray。页面：�
 
 Windows 界面首选 Segoe UI，缺失字形由 DirectWrite 回退。其他平台使用 `.SystemUIFont`。等宽文本使用平台默认等宽字体，基础字号为 13px。
 
-主窗口、托盘浮窗和新组件均使用 GPUI 原有的字号与间距，布局基准为 1rem = 16 个逻辑像素。`vendor/gpui-pre` 在 Windows 上解析完文字样式继承后，将字号增加 1 个逻辑像素，供测量与绘制共用。显式字号和等宽文本适用同一规则。
+主窗口、托盘浮窗和新组件均使用 GPUI 原有的字号与间距，布局基准为 1rem = 16 个逻辑像素。`vendor/gpui` 在 Windows 上解析完文字样式继承后，将字号增加 1 个逻辑像素，供测量与绘制共用。显式字号和等宽文本适用同一规则。
 
 | GPUI 方法 | 基础字号 | Windows 实际字号 |
 |---|---:|---:|
@@ -138,7 +138,7 @@ Windows 界面首选 Segoe UI，缺失字形由 DirectWrite 回退。其他平�
 | `text_lg` | 18px | 19px |
 | `text_xl` | 20px | 21px |
 
-`vendor/gpui-pre-windows` 使用 DirectWrite 的 `Natural Symmetric` 字形渲染模式，并沿用字体推荐的像素网格对齐策略。Mica 和 Acrylic 使用灰度抗锯齿，纯色窗口按系统设置选择 ClearType 或灰度抗锯齿。
+`vendor/gpui_platform_windows` 使用 DirectWrite 的 `Natural Symmetric` 字形渲染模式，并沿用字体推荐的像素网格对齐策略。Mica 和 Acrylic 使用灰度抗锯齿，纯色窗口按系统设置选择 ClearType 或灰度抗锯齿。
 
 ```css
 --font-sans: system-ui;   /* GPUI ".SystemUIFont"：macOS SF Pro / PingFang SC，Windows Segoe UI / 微软雅黑 UI */

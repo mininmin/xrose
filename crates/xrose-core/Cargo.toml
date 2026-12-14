@@ -50,6 +50,7 @@ prost.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 easytier.workspace = true
+easytier-core.workspace = true
 async-trait.workspace = true
 async-socks5.workspace = true
 tokio-smoltcp.workspace = true
@@ -64,7 +65,7 @@ dispatch2.workspace = true
 [target.'cfg(windows)'.dependencies]
 widestring.workspace = true
 winreg.workspace = true
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -81,7 +82,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

@@ -1,9 +1,24 @@
 //! User-initiated UDP reachability and NAT classification, independent of the running core.
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use easytier::common::stun::{StunInfoCollector, UdpNatTypeDetector};
+use async_trait::async_trait;
+use easytier::common::stun::StunInfoCollector;
+use easytier_core::{
+    connectivity::stun::UdpNatTypeDetector,
+    host::dns::{DnsQuery, DnsRecordResolver, DnsResolver, DnsSrvRecord},
+    socket::{
+        SocketContext,
+        tcp::{TcpConnectOptions, VirtualTcpSocket, VirtualTcpSocketFactory},
+        udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+    },
+};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::settings::Language;
 
@@ -48,8 +63,131 @@ impl NatProbe {
     }
 }
 
+struct TokioStunUdpSocket(tokio::net::UdpSocket);
+
+#[async_trait]
+impl VirtualUdpSocket for TokioStunUdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.0.send_to(data, addr).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.0.recv_from(buf).await
+    }
+}
+
+struct StubTcpSocket;
+
+impl AsyncRead for StubTcpSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP STUN unsupported",
+        )))
+    }
+}
+
+impl AsyncWrite for StubTcpSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP STUN unsupported",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl VirtualTcpSocket for StubTcpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP STUN unsupported",
+        ))
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP STUN unsupported",
+        ))
+    }
+}
+
+#[derive(Default)]
+struct TokioStunRuntime;
+
+#[async_trait]
+impl VirtualUdpSocketFactory for TokioStunRuntime {
+    type Socket = TokioStunUdpSocket;
+
+    async fn bind_udp(&self, options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+        let addr = options
+            .local_addr
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let socket = tokio::net::UdpSocket::bind(addr).await?;
+        Ok(Arc::new(TokioStunUdpSocket(socket)))
+    }
+}
+
+#[async_trait]
+impl VirtualTcpSocketFactory for TokioStunRuntime {
+    type Socket = StubTcpSocket;
+
+    async fn connect_tcp(&self, _options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+        anyhow::bail!("TCP STUN unsupported")
+    }
+}
+
+#[async_trait]
+impl DnsResolver for TokioStunRuntime {
+    async fn resolve(&self, query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+        let ips = tokio::net::lookup_host((query.host.as_str(), 0))
+            .await?
+            .map(|addr| addr.ip())
+            .collect();
+        Ok(ips)
+    }
+}
+
+#[async_trait]
+impl DnsRecordResolver for TokioStunRuntime {
+    async fn resolve_txt(&self, _query: DnsQuery) -> anyhow::Result<String> {
+        anyhow::bail!("TXT DNS record resolution unsupported")
+    }
+
+    async fn resolve_srv(&self, _query: DnsQuery) -> anyhow::Result<Vec<DnsSrvRecord>> {
+        anyhow::bail!("SRV DNS record resolution unsupported")
+    }
+}
+
 pub async fn probe() -> NatProbe {
-    let detector = UdpNatTypeDetector::new(StunInfoCollector::get_default_servers(), 1);
+    let runtime = Arc::new(TokioStunRuntime);
+    let detector = UdpNatTypeDetector::new(
+        runtime.clone(),
+        runtime,
+        SocketContext::default(),
+        StunInfoCollector::get_default_servers(),
+        1,
+    );
     match tokio::time::timeout(Duration::from_secs(8), detector.detect_nat_type(0)).await {
         Ok(Ok(result)) => NatProbe {
             classification: format!("{:?}", result.nat_type()),

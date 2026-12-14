@@ -1,6 +1,6 @@
 //! Embedded scoped MagicDNS responder for EasyTier virtual networks.
 use crate::{Error, Result};
-use easytier::peers::peer_manager::PeerManager;
+use easytier::instance::factory::NativeCoreInstance;
 use hickory_proto::{
     op::{Message, MessageType, ResponseCode},
     rr::{
@@ -33,7 +33,7 @@ impl MagicDnsServer {
     pub(super) async fn start(
         listen: SocketAddr,
         zone: String,
-        peer_mgr: Arc<PeerManager>,
+        instance: Arc<NativeCoreInstance>,
     ) -> Result<Self> {
         let normalized_zone = normalize_zone(&zone);
         if !super::coexist::valid_suffix(&normalized_zone) {
@@ -46,7 +46,7 @@ impl MagicDnsServer {
             .await
             .map_err(|_| Error::other("EasyTier MagicDNS TCP 端口已被占用"))?;
 
-        let udp_peers = peer_mgr.clone();
+        let udp_instance = instance.clone();
         let udp_zone = normalized_zone.clone();
         let udp_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -54,14 +54,14 @@ impl MagicDnsServer {
                 let Ok((n, client)) = udp.recv_from(&mut buf).await else {
                     break;
                 };
-                let hosts = collect_hosts(&udp_peers).await;
+                let hosts = collect_hosts(&udp_instance).await;
                 if let Some(reply) = resolve_query(&buf[..n], &udp_zone, &hosts) {
                     let _ = udp.send_to(&reply, client).await;
                 }
             }
         }));
 
-        let tcp_peers = peer_mgr;
+        let tcp_instance = instance;
         let tcp_zone = normalized_zone;
         let tcp_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut clients = JoinSet::new();
@@ -75,10 +75,10 @@ impl MagicDnsServer {
                         if clients.len() >= MAX_TCP_CLIENTS {
                             continue;
                         }
-                        let peers = tcp_peers.clone();
+                        let instance = tcp_instance.clone();
                         let zone = tcp_zone.clone();
                         clients.spawn(async move {
-                            let _ = handle_tcp_client(stream, peers, zone).await;
+                            let _ = handle_tcp_client(stream, instance, zone).await;
                         });
                     }
                 }
@@ -94,7 +94,7 @@ impl MagicDnsServer {
 
 async fn handle_tcp_client(
     mut stream: TcpStream,
-    peer_mgr: Arc<PeerManager>,
+    instance: Arc<NativeCoreInstance>,
     zone: String,
 ) -> std::io::Result<()> {
     let len = tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_u16())
@@ -107,7 +107,7 @@ async fn handle_tcp_client(
     tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut query))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "dns timeout"))??;
-    let hosts = collect_hosts(&peer_mgr).await;
+    let hosts = collect_hosts(&instance).await;
     if let Some(reply) = resolve_query(&query, &zone, &hosts)
         && let Ok(reply_len) = u16::try_from(reply.len())
     {
@@ -120,16 +120,17 @@ async fn handle_tcp_client(
 
 type HostRecord = (String, Vec<Ipv4Addr>, Vec<Ipv6Addr>);
 
-async fn collect_hosts(peer_mgr: &Arc<PeerManager>) -> Vec<HostRecord> {
-    let ctx = peer_mgr.get_global_ctx();
+async fn collect_hosts(instance: &Arc<NativeCoreInstance>) -> Vec<HostRecord> {
+    let node = instance.node_snapshot().await;
     let mut records = Vec::new();
-    let self_v4 = ctx.get_ipv4().map(|ip| ip.address()).into_iter().collect();
-    let self_v6 = ctx.get_ipv6().map(|ip| ip.address()).into_iter().collect();
-    records.push((ctx.get_hostname(), self_v4, self_v6));
+    let self_v4 = node.ipv4_addr.map(|ip| ip.address()).into_iter().collect();
+    let self_v6 = node.ipv6_addr.map(|ip| ip.address()).into_iter().collect();
+    records.push((node.hostname, self_v4, self_v6));
 
-    let routes = peer_mgr.list_routes().await;
-    for route in routes {
-        if route.cost <= 0 || route.peer_id == peer_mgr.my_peer_id() {
+    let my_peer_id = instance.peer_id();
+    for raw_route in instance.route_snapshots().await {
+        let route: easytier::proto::api::instance::Route = raw_route.into();
+        if route.cost <= 0 || route.peer_id == my_peer_id {
             continue;
         }
         let v4 = route
@@ -174,24 +175,21 @@ pub(crate) fn resolve_query(
     hosts: &[HostRecord],
 ) -> Option<Vec<u8>> {
     let request = Message::from_vec(request_bytes).ok()?;
-    if request.message_type() != MessageType::Query {
+    if request.message_type != MessageType::Query {
         return None;
     }
 
-    let mut response = Message::new();
-    response.set_id(request.id());
-    response.set_message_type(MessageType::Response);
-    response.set_op_code(request.op_code());
-    response.set_authoritative(true);
-    response.set_recursion_desired(request.recursion_desired());
-    response.set_recursion_available(true);
+    let mut response = Message::response(request.id, request.op_code);
+    response.metadata.authoritative = true;
+    response.metadata.recursion_desired = request.recursion_desired;
+    response.metadata.recursion_available = true;
 
-    if request.queries().is_empty() {
-        response.set_response_code(ResponseCode::FormErr);
+    if request.queries.is_empty() {
+        response.metadata.response_code = ResponseCode::FormErr;
         return response.to_vec().ok();
     }
 
-    let query = request.queries()[0].clone();
+    let query = request.queries[0].clone();
     response.add_query(query.clone());
 
     let qname = query
@@ -202,15 +200,15 @@ pub(crate) fn resolve_query(
     let zone = normalize_zone(zone);
 
     if qname == zone {
-        response.set_response_code(ResponseCode::NoError);
+        response.metadata.response_code = ResponseCode::NoError;
         return response.to_vec().ok();
     }
     let Some(prefix) = qname.strip_suffix(&format!(".{zone}")) else {
-        response.set_response_code(ResponseCode::Refused);
+        response.metadata.response_code = ResponseCode::Refused;
         return response.to_vec().ok();
     };
     if prefix.is_empty() || prefix.contains('.') {
-        response.set_response_code(ResponseCode::NXDomain);
+        response.metadata.response_code = ResponseCode::NXDomain;
         return response.to_vec().ok();
     }
 
@@ -225,11 +223,11 @@ pub(crate) fn resolve_query(
     }
 
     if matched.is_empty() {
-        response.set_response_code(ResponseCode::NXDomain);
+        response.metadata.response_code = ResponseCode::NXDomain;
         return response.to_vec().ok();
     }
 
-    response.set_response_code(ResponseCode::NoError);
+    response.metadata.response_code = ResponseCode::NoError;
     match query.query_type() {
         RecordType::A => {
             for (v4s, _) in matched {
@@ -262,14 +260,12 @@ pub(crate) fn resolve_query(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::Query;
+    use hickory_proto::op::{OpCode, Query};
     use hickory_proto::rr::Name;
 
     fn build_query(name: &str, rtype: RecordType) -> Vec<u8> {
-        let mut msg = Message::new();
-        msg.set_id(0x4242);
-        msg.set_message_type(MessageType::Query);
-        msg.set_recursion_desired(true);
+        let mut msg = Message::new(0x4242, MessageType::Query, OpCode::Query);
+        msg.metadata.recursion_desired = true;
         msg.add_query(Query::query(Name::from_ascii(name).unwrap(), rtype));
         msg.to_vec().unwrap()
     }
@@ -291,9 +287,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(a_reply.response_code(), ResponseCode::NoError);
+        assert_eq!(a_reply.response_code, ResponseCode::NoError);
         assert_eq!(
-            a_reply.answers()[0].data().ip_addr(),
+            a_reply.answers[0].data.ip_addr(),
             Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 126, 126, 2)))
         );
 
@@ -306,9 +302,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(aaaa_reply.response_code(), ResponseCode::NoError);
+        assert_eq!(aaaa_reply.response_code, ResponseCode::NoError);
         assert_eq!(
-            aaaa_reply.answers()[0].data().ip_addr(),
+            aaaa_reply.answers[0].data.ip_addr(),
             Some(std::net::IpAddr::V6(Ipv6Addr::new(
                 0xfd00, 0x126, 0, 0, 0, 0, 0, 2
             )))
@@ -323,8 +319,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(https_reply.response_code(), ResponseCode::NoError);
-        assert!(https_reply.answers().is_empty());
+        assert_eq!(https_reply.response_code, ResponseCode::NoError);
+        assert!(https_reply.answers.is_empty());
 
         let nx_reply = Message::from_vec(
             &resolve_query(
@@ -335,7 +331,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(nx_reply.response_code(), ResponseCode::NXDomain);
+        assert_eq!(nx_reply.response_code, ResponseCode::NXDomain);
 
         let deep_nx = Message::from_vec(
             &resolve_query(
@@ -346,7 +342,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(deep_nx.response_code(), ResponseCode::NXDomain);
+        assert_eq!(deep_nx.response_code, ResponseCode::NXDomain);
 
         let refused = Message::from_vec(
             &resolve_query(
@@ -357,16 +353,13 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(refused.response_code(), ResponseCode::Refused);
+        assert_eq!(refused.response_code, ResponseCode::Refused);
     }
 
     #[tokio::test]
     async fn live_udp_and_tcp_magic_dns_server_resolves_local_hostname() {
         use crate::mesh::{MeshProfile, MeshSecret, easytier::configuration};
-        use easytier::{
-            common::{global_ctx::GlobalCtx, stun::MockStunInfoCollector},
-            peers::{create_packet_recv_chan, peer_manager::RouteAlgoType},
-        };
+        use easytier::{common::config::ConfigLoader, instance::factory::create_native_instance};
 
         let profile = MeshProfile {
             hostname: "gw-alpha".into(),
@@ -376,19 +369,28 @@ mod tests {
             ipv4: "10.126.126.9/24".into(),
             ..Default::default()
         };
-        let ctx = Arc::new(GlobalCtx::new(configuration(&profile).unwrap()));
-        ctx.replace_stun_info_collector(Box::new(MockStunInfoCollector {
-            udp_nat_type: Default::default(),
-        }));
-        let (tx, _rx) = create_packet_recv_chan();
-        let peer_mgr = Arc::new(PeerManager::new(RouteAlgoType::Ospf, ctx, tx));
+        let config = configuration(&profile).unwrap();
+        config.set_peers(vec![]);
+        config.set_listeners(vec![]);
+        config.set_stun_servers(Some(vec![]));
+        config.set_tcp_stun_servers(Some(vec![]));
+        config.set_stun_servers_v6(Some(vec![]));
+        let mut flags = config.get_flags();
+        flags.no_tun = true;
+        flags.disable_p2p = true;
+        flags.disable_udp_hole_punching = true;
+        flags.disable_tcp_hole_punching = true;
+        flags.disable_upnp = true;
+        config.set_flags(flags);
+        let instance = create_native_instance(config).unwrap();
+        instance.start().await.unwrap();
 
         let probe_udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = probe_udp.local_addr().unwrap().port();
         drop(probe_udp);
         let listen: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
 
-        let _server = MagicDnsServer::start(listen, "corp.et.net".into(), peer_mgr)
+        let _server = MagicDnsServer::start(listen, "corp.et.net".into(), instance.clone())
             .await
             .unwrap();
 
@@ -398,9 +400,9 @@ mod tests {
         let mut buf = [0u8; 512];
         let (n, _) = client_udp.recv_from(&mut buf).await.unwrap();
         let msg = Message::from_vec(&buf[..n]).unwrap();
-        assert_eq!(msg.response_code(), ResponseCode::NoError);
+        assert_eq!(msg.response_code, ResponseCode::NoError);
         assert_eq!(
-            msg.answers()[0].data().ip_addr(),
+            msg.answers[0].data.ip_addr(),
             Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 126, 126, 9)))
         );
 
@@ -414,8 +416,9 @@ mod tests {
         tcp.read_exact(&mut tcp_buf).await.unwrap();
         let tcp_msg = Message::from_vec(&tcp_buf).unwrap();
         assert_eq!(
-            tcp_msg.answers()[0].data().ip_addr(),
+            tcp_msg.answers[0].data.ip_addr(),
             Some(std::net::IpAddr::V4(Ipv4Addr::new(10, 126, 126, 9)))
         );
+        instance.stop().await;
     }
 }

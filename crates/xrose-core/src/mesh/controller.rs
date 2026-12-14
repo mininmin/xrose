@@ -190,7 +190,6 @@ impl MeshController {
     /// Derive the WireGuard portal client configuration on demand without storing
     /// the generated private key inside snapshots or logs.
     pub fn vpn_portal_client_config(&self, id: &str) -> Result<String> {
-        use base64::{Engine, prelude::BASE64_STANDARD};
         let profile = self.profile(id)?;
         if profile.provider != MeshProvider::EasyTier || !profile.easytier.vpn_portal.enabled {
             return Err(Error::config("该组网未启用 EasyTier WireGuard VPN 门户"));
@@ -210,8 +209,10 @@ impl MeshController {
             .trim()
             .parse()
             .map_err(|_| Error::config("WireGuard VPN 门户监听地址无效"))?;
-        let key_seed = format!("{}{}", profile.network_name, profile.network_secret.0);
-        let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(&key_seed, &key_seed);
+        let keys = super::easytier::derive_vpn_portal_keys(
+            &profile.network_name,
+            &profile.network_secret.0,
+        );
         let mut allowed_ips = std::collections::BTreeSet::new();
         allowed_ips.insert(client_net.trunc().to_string());
         if let Some(active) = self.networks.read().iter().find(|n| n.profile_id == id) {
@@ -249,8 +250,7 @@ impl MeshController {
         };
         Ok(format!(
             "[Interface]\nPrivateKey = {}\nAddress = {client_ip}/32\n\n[Peer]\nPublicKey = {}\nAllowedIPs = {allowed}\nEndpoint = {listen}{endpoint_note}\nPersistentKeepalive = 25\n",
-            BASE64_STANDARD.encode(wg.peer_secret_key()),
-            BASE64_STANDARD.encode(wg.my_public_key()),
+            keys.client_private_b64, keys.server_public_b64,
         ))
     }
 

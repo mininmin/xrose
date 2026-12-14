@@ -1,7 +1,11 @@
 //! GPUI Kit flyout, independent of the native tray backend and main window.
 
 use gpui_base::{Disableable, Scrollbar, ScrollbarMode};
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -46,15 +50,28 @@ fn popup_desired_height(dashboard: &Dashboard, failures_expanded: bool) -> f32 {
 }
 
 #[derive(Default)]
-pub struct PopupManager {
+struct PopupState {
     window: Option<AnyWindowHandle>,
     view: Option<Entity<PopupView>>,
     last_refresh: Option<Instant>,
+    in_flight: bool,
+}
+
+#[derive(Default)]
+pub struct PopupManager {
+    state: Rc<RefCell<PopupState>>,
+    opening: Option<Task<()>>,
 }
 
 impl PopupManager {
     pub fn dismiss(&mut self, cx: &mut App) {
-        if let (Some(handle), Some(view)) = (self.window, self.view.as_ref()) {
+        self.opening.take();
+        let (window, view) = {
+            let mut state = self.state.borrow_mut();
+            state.in_flight = false;
+            (state.window, state.view.clone())
+        };
+        if let (Some(handle), Some(view)) = (window, view) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, _| view.dismiss(window))
             });
@@ -62,7 +79,13 @@ impl PopupManager {
     }
 
     pub fn dismiss_immediately(&mut self, cx: &mut App) {
-        if let (Some(handle), Some(view)) = (self.window, self.view.as_ref()) {
+        self.opening.take();
+        let (window, view) = {
+            let mut state = self.state.borrow_mut();
+            state.in_flight = false;
+            (state.window, state.view.clone())
+        };
+        if let (Some(handle), Some(view)) = (window, view) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, _| view.dismiss_immediately(window))
             });
@@ -70,21 +93,33 @@ impl PopupManager {
     }
 
     pub fn toggle(&mut self, service: &AppService, anchor: Option<PopupAnchor>, cx: &mut App) {
+        if self.state.borrow().in_flight {
+            self.state.borrow_mut().in_flight = false;
+            self.opening.take();
+            return;
+        }
+        let (existing_window, existing_view) = {
+            let state = self.state.borrow();
+            (state.window, state.view.clone())
+        };
         // Wayland cannot report global pointer hit-testing. Suppress the same
         // tray click's Activate when it immediately follows a focus dismissal.
         if cfg!(target_os = "linux")
-            && self.view.as_ref().is_some_and(|view| {
+            && existing_view.as_ref().is_some_and(|view| {
                 view.read(cx)
                     .deactivated_at
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
             })
         {
-            if let Some(view) = self.view.as_ref() {
+            if let Some(view) = existing_view.as_ref() {
                 view.update(cx, |view, _| view.deactivated_at = None);
             }
             return;
         }
-        if self.view.as_ref().is_some_and(|view| view.read(cx).visible) {
+        if existing_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).visible)
+        {
             self.dismiss(cx);
             return;
         }
@@ -109,7 +144,7 @@ impl PopupManager {
             work_area,
             size(px(400.), px(desired_height)),
         );
-        if let (Some(handle), Some(view)) = (self.window, self.view.as_ref()) {
+        if let (Some(handle), Some(view)) = (existing_window, existing_view) {
             let reused = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.anchor = anchor;
@@ -136,7 +171,7 @@ impl PopupManager {
         }
         let error_service = service.clone();
         let service = service.clone();
-        match open_window(
+        let open_task = open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -176,45 +211,56 @@ impl PopupManager {
                     )
                 })
             },
-        ) {
-            Ok((handle, view)) => {
-                let _ = handle.update(cx, |_, window, cx| {
-                    #[cfg(windows)]
-                    crate::window_effects::apply(window, cx);
-                    view.update(cx, |view, cx| view.show(window, bounds, cx));
-                });
-                self.window = Some(handle);
-                self.view = Some(view);
-                self.last_refresh = Some(Instant::now());
-            }
-            Err(err) => error_service.notify(
-                xrose_core::service::ToastLevel::Error,
-                format!(
-                    "{}{err}",
-                    tr(
-                        error_service.settings().language,
-                        "无法打开托盘浮窗：",
-                        "Failed to open tray flyout: ",
-                    )
+        );
+        self.state.borrow_mut().in_flight = true;
+        let state = self.state.clone();
+        self.opening = Some(cx.spawn(async move |cx| {
+            let result = open_task.await;
+            state.borrow_mut().in_flight = false;
+            match result {
+                Ok((handle, view)) => {
+                    cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            #[cfg(windows)]
+                            crate::window_effects::apply(window, cx);
+                            view.update(cx, |view, cx| view.show(window, bounds, cx));
+                        });
+                    });
+                    let mut state = state.borrow_mut();
+                    state.window = Some(handle);
+                    state.view = Some(view);
+                    state.last_refresh = Some(Instant::now());
+                }
+                Err(err) => error_service.notify(
+                    xrose_core::service::ToastLevel::Error,
+                    format!(
+                        "{}{err}",
+                        tr(
+                            error_service.settings().language,
+                            "无法打开托盘浮窗：",
+                            "Failed to open tray flyout: ",
+                        )
+                    ),
                 ),
-            ),
-        }
+            }
+        }));
     }
 
     pub fn tick(&mut self, service: &AppService, cx: &mut App) {
-        if self
-            .last_refresh
-            .is_some_and(|last| last.elapsed() < Duration::from_millis(400))
-        {
+        let (last_refresh, window, view) = {
+            let state = self.state.borrow();
+            (state.last_refresh, state.window, state.view.clone())
+        };
+        if last_refresh.is_some_and(|last| last.elapsed() < Duration::from_millis(400)) {
             return;
         }
-        let Some(view) = self.view.as_ref() else {
+        let Some(view) = view else {
             return;
         };
         if !view.read(cx).visible {
             return;
         }
-        if let Some(handle) = self.window {
+        if let Some(handle) = window {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.refresh_dashboard(dashboard::build(service), window, cx);
@@ -222,7 +268,7 @@ impl PopupManager {
                 })
             });
         }
-        self.last_refresh = Some(Instant::now());
+        self.state.borrow_mut().last_refresh = Some(Instant::now());
     }
 }
 

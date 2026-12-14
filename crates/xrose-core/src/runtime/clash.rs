@@ -143,7 +143,7 @@ impl ClashClient {
         Self {
             base: format!("http://127.0.0.1:{port}"),
             secret: secret.into(),
-            client: reqwest::Client::builder()
+            client: crate::http_client_builder()
                 .timeout(Duration::from_secs(5))
                 .no_proxy()
                 .build()

@@ -215,7 +215,7 @@ scoop install xrose/xrose
 <details>
 <summary>从源码构建</summary>
 
-- **环境要求**：Rust 1.95+，Windows、macOS 或 Linux 桌面环境。
+- **环境要求**：Rust 1.100+，Windows、macOS 或 Linux 桌面环境。
 - **Linux 依赖**：需要 GTK3、`libxkbcommon` 与 `wayland-client`（或 X11）开发库；屏幕二维码扫描另需 Clang、PipeWire、XCB、XRandR、D-Bus、GBM 与 EGL 开发库。
 - **macOS 打包**：运行 `scripts/build-macos.sh -r --open` 构建、安装并打开 `Xrose.app`（涉及系统通知或屏幕录制权限时，请从应用包启动）。
 - **Windows 构建**：参见 [组网文档 · Windows 构建](docs/MESH.md#windows-构建)。

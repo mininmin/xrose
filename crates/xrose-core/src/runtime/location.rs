@@ -99,7 +99,7 @@ pub(crate) async fn lookup(server: &str, language: Language) -> NodeLocation {
                 .find(|ip| is_public(*ip))?
         };
         // Bypass the system proxy so this also works while the core is stopped.
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .no_proxy()
             .timeout(Duration::from_secs(6))
             .build()

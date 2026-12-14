@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{Error, Result};
 use async_socks5::{AddrKind, Auth, SocksDatagram};
-use easytier::{
-    peers::{PeerPacketFilter, peer_manager::PeerManager},
-    tunnel::packet_def::{PacketType, ZCPacket},
+use easytier_core::{
+    packet::{PacketType, ZCPacket},
+    peers::{PeerPacketFilter, PeerPacketFilterResult, peer_manager::PeerManagerCore},
 };
 use std::{
     collections::HashMap,
@@ -44,7 +44,13 @@ struct Filter {
 }
 #[async_trait::async_trait]
 impl PeerPacketFilter for Filter {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.filter_packet(packet).into()
+    }
+}
+
+impl Filter {
+    fn filter_packet(&self, packet: ZCPacket) -> Option<ZCPacket> {
         let Some(header) = packet.peer_manager_header() else {
             return Some(packet);
         };
@@ -89,7 +95,7 @@ pub(super) struct Gateway {
 }
 impl Gateway {
     pub async fn start(
-        peer: Arc<PeerManager>,
+        peer: Arc<PeerManagerCore>,
         address_v4: Option<Ipv4Addr>,
         address_v6: Option<Ipv6Addr>,
         bridge: ExitBridge,
@@ -489,7 +495,7 @@ fn make_exit_stack(
     ))
 }
 
-async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Receiver<Input>) {
+async fn run(peer: Arc<PeerManagerCore>, bridge: ExitBridge, mut packets: mpsc::Receiver<Input>) {
     let (input_v4, received_v4) = mpsc::channel(512);
     let (output_v4, mut replies_v4) = mpsc::channel(512);
     let net_v4 = make_exit_stack(
@@ -929,7 +935,10 @@ mod tests {
             .mut_peer_manager_header()
             .unwrap()
             .set_exit_node(true);
-        assert!(filter.try_process_packet_from_peer(packet).await.is_none());
+        assert!(matches!(
+            filter.try_process_packet_from_peer(packet).await,
+            PeerPacketFilterResult::Consumed
+        ));
 
         // IPv6 exit packet with extension header is captured and dropped fail-closed.
         let mut ext_v6 = udp6_packet(b"ext");
@@ -940,11 +949,17 @@ mod tests {
             .mut_peer_manager_header()
             .unwrap()
             .set_exit_node(true);
-        assert!(filter.try_process_packet_from_peer(pkt_ext).await.is_none());
+        assert!(matches!(
+            filter.try_process_packet_from_peer(pkt_ext).await,
+            PeerPacketFilterResult::Consumed
+        ));
 
         let mut packet = ZCPacket::new_with_payload(&udp_packet(b"subnet"));
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
-        assert!(filter.try_process_packet_from_peer(packet).await.is_some());
+        assert!(matches!(
+            filter.try_process_packet_from_peer(packet).await,
+            PeerPacketFilterResult::Pass(_)
+        ));
     }
 
     async fn policy_fixture() -> (ExitBridge, AbortOnDropHandle<()>) {
@@ -1021,8 +1036,8 @@ mod tests {
     }
 
     fn delayed_tunnel(
-        tunnel: Box<dyn easytier::tunnel::Tunnel>,
-    ) -> Box<dyn easytier::tunnel::Tunnel> {
+        tunnel: Box<dyn easytier_core::tunnel::Tunnel>,
+    ) -> Box<dyn easytier_core::tunnel::Tunnel> {
         use futures_util::StreamExt;
         let info = tunnel.info();
         let (reader, writer) = tunnel.split();
@@ -1033,7 +1048,7 @@ mod tests {
                 packet
             })
             .buffered(1024);
-        Box::new(easytier::tunnel::common::TunnelWrapper::new(
+        Box::new(easytier_core::tunnel::wrapper::TunnelWrapper::new(
             reader, writer, info,
         ))
     }
@@ -1064,10 +1079,30 @@ mod tests {
             MeshProfile, MeshSecret, easytier::configuration, easytier_gateway::GatewayRoute,
         };
         use easytier::{
-            common::{global_ctx::GlobalCtx, stun::MockStunInfoCollector},
-            peers::{create_packet_recv_chan, peer_manager::RouteAlgoType},
-            tunnel::ring::create_ring_tunnel_pair,
+            common::config::ConfigLoader,
+            instance::factory::{NativeCoreInstance, create_native_instance},
         };
+        use easytier_core::tunnel::ring::create_ring_tunnel_pair;
+
+        struct UncapturedCaptureFilter(tokio::sync::mpsc::UnboundedSender<ZCPacket>);
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for UncapturedCaptureFilter {
+            async fn try_process_packet_from_peer(
+                &self,
+                packet: ZCPacket,
+            ) -> PeerPacketFilterResult {
+                if packet
+                    .peer_manager_header()
+                    .is_some_and(|h| h.packet_type == PacketType::Data as u8)
+                {
+                    let _ = self.0.send(packet);
+                    PeerPacketFilterResult::Consumed
+                } else {
+                    PeerPacketFilterResult::Pass(packet)
+                }
+            }
+        }
+
         tokio::time::timeout(Duration::from_secs(25), async {
             let profile = |v4: &str, v6: &str| MeshProfile {
                 network_name: "fixture".into(),
@@ -1077,28 +1112,44 @@ mod tests {
                 ipv6: v6.into(),
                 ..Default::default()
             };
-            let manager = |profile: &MeshProfile| {
-                let ctx = Arc::new(GlobalCtx::new(configuration(profile).unwrap()));
-                ctx.replace_stun_info_collector(Box::new(MockStunInfoCollector {
-                    udp_nat_type: Default::default(),
-                }));
-                let (tx, rx) = create_packet_recv_chan();
-                (Arc::new(PeerManager::new(RouteAlgoType::Ospf, ctx, tx)), rx)
+            let instance_for = |profile: &MeshProfile| -> Arc<NativeCoreInstance> {
+                let config = configuration(profile).unwrap();
+                config.set_peers(vec![]);
+                config.set_listeners(vec![]);
+                config.set_stun_servers(Some(vec![]));
+                config.set_tcp_stun_servers(Some(vec![]));
+                config.set_stun_servers_v6(Some(vec![]));
+                let mut flags = config.get_flags();
+                flags.no_tun = true;
+                flags.disable_p2p = true;
+                flags.disable_udp_hole_punching = true;
+                flags.disable_tcp_hole_punching = true;
+                flags.disable_upnp = true;
+                config.set_flags(flags);
+                create_native_instance(config).unwrap()
             };
-            let (local, _local_packets) = manager(&profile("192.0.2.1/24", "fd00:126::1/64"));
-            let (remote, mut uncaptured) = manager(&profile("192.0.2.2/24", "fd00:126::2/64"));
-            local.run().await.unwrap();
-            remote.run().await.unwrap();
+            let local = instance_for(&profile("192.0.2.1/24", "fd00:126::1/64"));
+            let remote = instance_for(&profile("192.0.2.2/24", "fd00:126::2/64"));
+            let (uncaptured_tx, mut uncaptured) = tokio::sync::mpsc::unbounded_channel();
+            local.start().await.unwrap();
+            remote.start().await.unwrap();
+            // Register BEFORE Gateway::start because newest pipeline entries execute first.
+            remote
+                .peer_manager()
+                .add_packet_process_pipeline(Box::new(UncapturedCaptureFilter(uncaptured_tx)))
+                .await;
             let (a, b) = create_ring_tunnel_pair();
             let (a, b) = tokio::join!(
-                local.add_client_tunnel(delayed_tunnel(a), false),
-                remote.add_tunnel_as_server(delayed_tunnel(b), true)
+                local.peer_manager().add_client_tunnel(delayed_tunnel(a)),
+                remote
+                    .peer_manager()
+                    .add_tunnel_as_server(delayed_tunnel(b))
             );
             a.unwrap();
             b.unwrap();
             let (bridge, _policy) = policy_fixture().await;
             let _exit = Gateway::start(
-                remote.clone(),
+                remote.peer_manager().clone(),
                 Some(Ipv4Addr::new(192, 0, 2, 2)),
                 Some("fd00:126::2".parse().unwrap()),
                 bridge,
@@ -1106,7 +1157,7 @@ mod tests {
             .await
             .unwrap();
             let gateway = super::super::easytier_gateway::Gateway::start(
-                local,
+                local.peer_manager().clone(),
                 Some("192.0.2.1/24".parse().unwrap()),
                 Some("fd00:126::1/64".parse().unwrap()),
                 0,
@@ -1115,7 +1166,7 @@ mod tests {
             )
             .await
             .unwrap();
-            gateway.set_exit_peer(Some(remote.my_peer_id()));
+            gateway.set_exit_peer(Some(remote.peer_id()));
 
             // IPv4 TCP
             let mut tcp = TcpStream::connect(gateway.listen).await.unwrap();
@@ -1200,6 +1251,14 @@ mod tests {
                 uncaptured.try_recv().is_err(),
                 "exit packets must not reach the host interface"
             );
+            drop(tcp);
+            drop(tcp6);
+            drop(download);
+            drop(udp);
+            drop(gateway);
+            drop(_exit);
+            local.stop().await;
+            remote.stop().await;
         })
         .await
         .expect("TCP and fragmented UDP complete through the policy bridge");

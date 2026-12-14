@@ -4,9 +4,97 @@ use crate::{Error, Result};
 use easytier::{
     common::config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
     common::global_ctx::GlobalCtxEvent,
-    instance::instance::Instance,
+    instance::factory::{
+        NativeCoreInstance, create_native_instance, subscribe_native_instance_event,
+    },
     proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupIdentity, GroupInfo, Protocol, Rule},
 };
+
+pub(crate) const VPN_PORTAL_CLIENT_NAME: &str = "default";
+const VPN_PORTAL_HKDF_SALT: &[u8] = b"easytier/wireguard-portal/v1";
+const VPN_PORTAL_HKDF_DOMAIN: &[u8] = b"wireguard-client";
+
+pub(crate) struct VpnPortalKeys {
+    pub(crate) server_private_b64: String,
+    pub(crate) server_public_b64: String,
+    pub(crate) client_private_b64: String,
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    const BLOCK_LEN: usize = 64;
+    let mut block_key = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let hashed = sha2::Sha256::digest(key);
+        block_key[..32].copy_from_slice(&hashed);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= block_key[i];
+        opad[i] ^= block_key[i];
+    }
+    let mut inner = sha2::Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = sha2::Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) {
+    let prk = hmac_sha256(salt, ikm);
+    let mut prev: &[u8] = &[];
+    let mut prev_buf: [u8; 32];
+    let mut offset = 0usize;
+    let mut counter = 1u8;
+    while offset < okm.len() {
+        let mut msg = Vec::with_capacity(prev.len() + info.len() + 1);
+        msg.extend_from_slice(prev);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        prev_buf = hmac_sha256(&prk, &msg);
+        prev = &prev_buf;
+        let take = (okm.len() - offset).min(32);
+        okm[offset..offset + take].copy_from_slice(&prev_buf[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
+fn derive_portal_named_key(master: &[u8; 32], domain: &[u8], name: &str) -> [u8; 32] {
+    let mut info = Vec::with_capacity(8 + domain.len() + name.len());
+    info.extend_from_slice(&(domain.len() as u32).to_be_bytes());
+    info.extend_from_slice(domain);
+    info.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    info.extend_from_slice(name.as_bytes());
+    let mut out = [0u8; 32];
+    hkdf_sha256(VPN_PORTAL_HKDF_SALT, master, &info, &mut out);
+    out
+}
+
+pub(crate) fn derive_vpn_portal_keys(network_name: &str, network_secret: &str) -> VpnPortalKeys {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    let key_seed = format!("{network_name}{network_secret}");
+    let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(&key_seed, &key_seed);
+    let mut server_private = [0u8; 32];
+    server_private.copy_from_slice(wg.my_secret_key());
+    let client_private = derive_portal_named_key(
+        &server_private,
+        VPN_PORTAL_HKDF_DOMAIN,
+        VPN_PORTAL_CLIENT_NAME,
+    );
+    VpnPortalKeys {
+        server_private_b64: BASE64_STANDARD.encode(server_private),
+        server_public_b64: BASE64_STANDARD.encode(wg.my_public_key()),
+        client_private_b64: BASE64_STANDARD.encode(client_private),
+    }
+}
 
 // EasyTier 2.6 does not publish enable_exit_node in route capabilities.
 // Announce Xrose exits via a network-scoped, signed group membership.
@@ -73,7 +161,7 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
         c.set_ipv6(None);
     }
     if p.easytier.vpn_portal.enabled {
-        let client_cidr = p
+        let client_net: ipnet::Ipv4Net = p
             .easytier
             .vpn_portal
             .client_cidr
@@ -87,14 +175,25 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
             .trim()
             .parse::<std::net::SocketAddr>()
             .map_err(|_| Error::config("WireGuard VPN 门户监听地址格式无效"))?;
-        c.set_vpn_portal_config(easytier::common::config::VpnPortalConfig {
-            client_cidr,
+        let client_ip = std::net::Ipv4Addr::from(u32::from(client_net.network()) + 1);
+        let virtual_ip = format!("{client_ip}/{}", client_net.prefix_len())
+            .parse()
+            .map_err(|_| Error::config("VPN 门户客户端网段无效"))?;
+        let keys = derive_vpn_portal_keys(&p.network_name, &p.network_secret.0);
+        c.set_vpn_portal_config(easytier_core::config::toml::VpnPortalConfig {
+            enabled: Some(true),
             wireguard_listen,
+            wireguard_private_key: Some(keys.server_private_b64),
+            clients: vec![easytier_core::config::toml::VpnPortalClientConfig {
+                name: VPN_PORTAL_CLIENT_NAME.to_string(),
+                virtual_ip,
+                groups: Vec::new(),
+            }],
         });
     }
     if p.easytier.secure_mode.enabled {
         let key = p.easytier.secure_mode.private_key.0.trim();
-        let processed = easytier::common::config::process_secure_mode_cfg(
+        let processed = easytier_core::config::normalize_secure_mode_config(
             easytier::proto::common::SecureModeConfig {
                 enabled: true,
                 local_private_key: (!key.is_empty()).then(|| key.to_string()),
@@ -167,7 +266,10 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
     flags.enable_udp_broadcast_relay = local.udp_broadcast_relay;
     flags.enable_ipv6 = options.ipv6_transport;
     flags.accept_dns = false;
-    flags.tld_dns_zone = p.easytier.effective_magic_dns_zone();
+    #[allow(deprecated)]
+    {
+        flags.tld_dns_zone = p.easytier.effective_magic_dns_zone();
+    }
     flags.data_compress_algo = match p.easytier.data_compression {
         super::EasyTierCompression::None => easytier::proto::common::CompressionAlgoPb::None as i32,
         super::EasyTierCompression::Zstd => easytier::proto::common::CompressionAlgoPb::Zstd as i32,
@@ -410,7 +512,7 @@ impl StartupObservation {
 }
 
 pub struct Backend {
-    instance: Instance,
+    instance: std::sync::Arc<NativeCoreInstance>,
     profile: MeshProfile,
     gateway: Option<super::easytier_gateway::Gateway>,
     forward_gateway: Option<(super::easytier_gateway::Gateway, super::forwards::Forwards)>,
@@ -421,7 +523,7 @@ pub struct Backend {
     ipv6_routes_installed: parking_lot::Mutex<bool>,
     started: std::time::Instant,
     observation: std::sync::Arc<parking_lot::Mutex<StartupObservation>>,
-    _events: tokio_util::task::AbortOnDropHandle<()>,
+    _events: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 fn to_v4_net(ip: impl std::fmt::Display) -> Option<ipnet::Ipv4Net> {
     ip.to_string().parse().ok()
@@ -469,27 +571,24 @@ impl Backend {
             // packet until our policy ingress has been installed ahead of it.
             config.set_acl(Some(build_acl(&profile, true)));
         }
-        let mut instance = Instance::new(config);
-        if policy_exit {
-            let ctx = instance.get_global_ctx();
-            ctx.get_acl_filter()
-                .reload_rules(ctx.config.get_acl().as_ref());
-        }
+        let instance = create_native_instance(config)
+            .map_err(|_| Error::other("EasyTier 初始化失败，请检查网络配置"))?;
         let observation =
             std::sync::Arc::new(parking_lot::Mutex::new(StartupObservation::default()));
-        let observed = observation.clone();
-        let mut receiver = instance.get_global_ctx().subscribe();
-        let events = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => observed.lock().observe(event),
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    _ => {}
+        let events = subscribe_native_instance_event(&instance).map(|mut receiver| {
+            let observed = observation.clone();
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                loop {
+                    match receiver.recv().await {
+                        Ok(event) => observed.lock().observe(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
                 }
-            }
-        }));
+            }))
+        });
         instance
-            .run()
+            .start()
             .await
             .map_err(|_| Error::other("EasyTier 启动失败，请检查虚拟网卡权限和网络配置"))?;
         let mut result = Self {
@@ -513,9 +612,9 @@ impl Backend {
         {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
             let (v4_inet, v6_inet) = loop {
-                let ctx = result.instance.get_global_ctx();
-                let v4 = ctx.get_ipv4();
-                let v6 = ctx.get_ipv6();
+                let node = result.instance.node_snapshot().await;
+                let v4 = node.ipv4_addr;
+                let v6 = node.ipv6_addr;
                 if v4.is_some() {
                     break (v4, v6);
                 }
@@ -532,7 +631,7 @@ impl Backend {
             if policy_exit {
                 result.exit_gateway = Some(
                     super::easytier_exit::Gateway::start(
-                        result.instance.get_peer_manager(),
+                        result.instance.peer_manager().clone(),
                         v4_inet.map(|ip| ip.address()),
                         v6_inet.map(|ip| ip.address()),
                         bridge.unwrap(),
@@ -543,7 +642,7 @@ impl Backend {
             if result.profile.outbound_port != 0 {
                 result.gateway = Some(
                     super::easytier_gateway::Gateway::start(
-                        result.instance.get_peer_manager(),
+                        result.instance.peer_manager().clone(),
                         v4_inet.and_then(to_v4_net),
                         v6_inet.and_then(to_v6_net),
                         result.profile.outbound_port,
@@ -567,9 +666,11 @@ impl Backend {
             }
         }
         if policy_exit {
-            let ctx = result.instance.get_global_ctx();
-            ctx.config.set_acl(original_acl.clone());
-            ctx.get_acl_filter().reload_rules(original_acl.as_ref());
+            result
+                .instance
+                .peer_manager()
+                .acl_filter()
+                .reload_rules(original_acl.as_ref());
         }
         if result.profile.easytier.magic_dns {
             let listen: std::net::SocketAddr = (
@@ -582,7 +683,7 @@ impl Backend {
             match super::easytier_dns::MagicDnsServer::start(
                 listen,
                 result.profile.easytier.effective_magic_dns_zone(),
-                result.instance.get_peer_manager(),
+                result.instance.clone(),
             )
             .await
             {
@@ -622,10 +723,10 @@ impl Backend {
         if services.is_empty() {
             return self.services.apply(&[]).await;
         }
-        let ctx = self.instance.get_global_ctx();
+        let node = self.instance.node_snapshot().await;
         let addresses: Vec<std::net::IpAddr> = [
-            ctx.get_ipv4().map(|ip| std::net::IpAddr::V4(ip.address())),
-            ctx.get_ipv6().map(|ip| std::net::IpAddr::V6(ip.address())),
+            node.ipv4_addr.map(|ip| std::net::IpAddr::V4(ip.address())),
+            node.ipv6_addr.map(|ip| std::net::IpAddr::V6(ip.address())),
         ]
         .into_iter()
         .flatten()
@@ -650,15 +751,15 @@ impl Backend {
     }
     pub(super) async fn set_forwards(&mut self, rules: &[super::PortForward]) -> Result<()> {
         if self.forward_gateway.is_none() && !rules.is_empty() {
-            let ctx = self.instance.get_global_ctx();
-            let v4_net = ctx.get_ipv4().and_then(to_v4_net);
-            let v6_net = ctx.get_ipv6().and_then(to_v6_net);
+            let node = self.instance.node_snapshot().await;
+            let v4_net = node.ipv4_addr.and_then(to_v4_net);
+            let v6_net = node.ipv6_addr.and_then(to_v6_net);
             if v4_net.is_none() && v6_net.is_none() {
                 return Err(Error::other("请等待 EasyTier 获得虚拟地址后重试"));
             }
             let password = super::MeshSecret(uuid::Uuid::new_v4().simple().to_string());
             let gateway = super::easytier_gateway::Gateway::start(
-                self.instance.get_peer_manager(),
+                self.instance.peer_manager().clone(),
                 v4_net,
                 v6_net,
                 0,
@@ -680,18 +781,15 @@ impl Backend {
         self.gateway.take();
         self.forward_gateway.take();
         let _ = self.services.apply(&[]).await;
-        // EasyTier's Instance::drop spawns an async cleanup task; bound it here
+        // `NativeCoreInstance::stop` tears down components cleanly; bound it here
         // so NIC/firewall teardown completes without stalling worker exit.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            self.instance.clear_resources(),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(250), self.instance.stop()).await;
     }
     pub async fn snapshot(&self) -> Result<MeshRuntimeView> {
-        let ctx = self.instance.get_global_ctx();
-        let v4 = ctx.get_ipv4();
-        let v6 = ctx.get_ipv6();
+        let node = self.instance.node_snapshot().await;
+        let v4 = node.ipv4_addr;
+        let v6 = node.ipv6_addr;
         let observation = self.observation.lock().clone();
         if observation.tun_failed {
             return Err(Error::other(
@@ -770,21 +868,42 @@ impl Backend {
         } else if self.profile.easytier.magic_dns && self.magic_dns_failed {
             state.warning = Some("EasyTier MagicDNS 未能监听 53 端口，域名解析未启用".into());
         }
-        let manager = self.instance.get_peer_manager();
+        let manager = self.instance.peer_manager();
         let route = manager.get_route();
-        let routes = manager.list_routes().await;
-        let peer_infos =
-            easytier::peers::rpc_service::PeerManagerRpcService::list_peers(manager.as_ref()).await;
+        let routes: Vec<easytier::proto::api::instance::Route> = self
+            .instance
+            .route_snapshots()
+            .await
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let peer_infos = self.instance.peer_snapshots().await;
         let mut peer_info_map: std::collections::HashMap<
             u32,
             easytier::proto::api::instance::PeerInfo,
-        > = peer_infos.into_iter().map(|pi| (pi.peer_id, pi)).collect();
+        > = peer_infos
+            .into_iter()
+            .map(|s| {
+                (
+                    s.peer_id,
+                    easytier::proto::api::instance::PeerInfo {
+                        peer_id: s.peer_id,
+                        default_conn_id: s.default_conn_id.map(Into::into),
+                        directly_connected_conns: s
+                            .directly_connected_conns
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                        conns: s.conns.into_iter().map(Into::into).collect(),
+                    },
+                )
+            })
+            .collect();
         let hop_names: std::collections::HashMap<u32, String> = routes
             .iter()
             .map(|r| (r.peer_id, r.hostname.clone()))
             .collect();
-        state.local_nat_type =
-            normalize_nat_type(ctx.get_stun_info_collector().get_stun_info().udp_nat_type);
+        state.local_nat_type = normalize_nat_type(node.stun_info.udp_nat_type);
         if let Some(gateway) = &self.gateway {
             let target = self.profile.exit_node.parse::<std::net::IpAddr>().ok();
             let selected = routes.iter().find(|r| {
@@ -1398,8 +1517,16 @@ mod tests {
             vec!["tcp://203.0.113.10:11010"]
         );
         let portal = c.get_vpn_portal_config().unwrap();
-        assert_eq!(portal.client_cidr.to_string(), "10.14.14.0/24");
+        let keys = derive_vpn_portal_keys(&p.network_name, &p.network_secret.0);
+        assert_eq!(portal.enabled, Some(true));
         assert_eq!(portal.wireguard_listen.to_string(), "0.0.0.0:22022");
+        assert_eq!(
+            portal.wireguard_private_key.as_deref(),
+            Some(keys.server_private_b64.as_str())
+        );
+        assert_eq!(portal.clients.len(), 1);
+        assert_eq!(portal.clients[0].name, VPN_PORTAL_CLIENT_NAME);
+        assert_eq!(portal.clients[0].virtual_ip.to_string(), "10.14.14.1/24");
         assert_eq!(
             c.get_peers()[0].peer_public_key.as_deref(),
             Some(peer_pub.as_str())
@@ -1417,7 +1544,9 @@ mod tests {
         );
         let flags = c.get_flags();
         assert!(!flags.accept_dns);
-        assert_eq!(flags.tld_dns_zone, "mesh.example");
+        #[allow(deprecated)]
+        let tld_dns_zone = flags.tld_dns_zone.as_str();
+        assert_eq!(tld_dns_zone, "mesh.example");
         assert_eq!(
             flags.data_compress_algo,
             easytier::proto::common::CompressionAlgoPb::Zstd as i32
@@ -1500,5 +1629,33 @@ mod tests {
                 .all(|c| c.name == "xrose-exit-startup" && c.default_action == Action::Drop as i32)
         );
         assert_eq!(startup.group.unwrap().members.len(), 2);
+    }
+
+    #[test]
+    fn hkdf_sha256_matches_rfc5869_test_case_1() {
+        let ikm = [0x0bu8; 22];
+        let salt = [
+            0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info = [0xf0u8, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let mut okm = [0u8; 42];
+        hkdf_sha256(&salt, &ikm, &info, &mut okm);
+        assert_eq!(
+            hex::encode(okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+
+    #[test]
+    fn derive_portal_named_key_matches_easytier_vector() {
+        let master = [7u8; 32];
+        let derived = derive_portal_named_key(&master, b"wireguard-client", "laptop");
+        assert_eq!(
+            derived,
+            [
+                5, 98, 244, 32, 245, 111, 41, 24, 163, 149, 201, 218, 22, 228, 8, 224, 134, 16,
+                173, 29, 62, 138, 202, 41, 172, 230, 189, 237, 207, 100, 51, 236,
+            ]
+        );
     }
 }

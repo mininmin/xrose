@@ -141,7 +141,7 @@ impl UpdateNetwork {
         } else {
             &self.user_agent
         };
-        let builder = reqwest::Client::builder().no_proxy().user_agent(agent);
+        let builder = crate::http_client_builder().no_proxy().user_agent(agent);
         if self.use_proxy {
             if !self.socks5.as_str().is_empty() {
                 let proxy = reqwest::Proxy::all(self.socks5.url()?)

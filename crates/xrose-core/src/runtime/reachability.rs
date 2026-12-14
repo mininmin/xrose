@@ -928,7 +928,7 @@ mod tests {
 
         // A local proxy that never replies keeps all HTTP probes off the network.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .proxy(reqwest::Proxy::all(format!("http://{}", silent.local_addr().unwrap())).unwrap())
             .build()
             .unwrap();

@@ -4,8 +4,8 @@ Xrose 支持 **EasyTier** 与 **Tailscale** 两种异地组网后端，允许双
 
 ## 后端实现与组件边界
 
-- **EasyTier（内置静态库）**：集成 EasyTier `2.6.4`（固定提交 `8428a89d2dabc94c97d370ec607c6ca142473626`），保留上游默认特性，无需外部可执行文件。普通 GUI 仅持有加密配置与脱敏快照；实际运行由提权助手托管当前可执行文件的 `--mesh-worker` 工作进程，在独立 Tokio 运行时中启动 `Instance`。
-- **Tailscale（独立组件）**：使用独立的 sing-box `1.14.4` 实例运行，组件下载与启动前均校验固定 SHA-256。管理 API 仅监听 loopback，随机 Bearer 凭证通过受保护文件传递；启动后经 gRPC 进行版本协商、状态订阅、设备探测与注销。身份目录独立于代理内核，断开保留身份，注销执行 Tailscale Logout；删除配置不会撤销控制台上的设备记录。
+- **EasyTier（内置静态库）**：集成 EasyTier `2.7.1`（固定提交 `0d9c52b169dc2112687ddefcf571cd01d383193c`），保留上游默认特性，无需外部可执行文件。普通 GUI 仅持有加密配置与脱敏快照；实际运行由提权助手托管当前可执行文件的 `--mesh-worker` 工作进程，在独立 Tokio 运行时中启动 `NativeCoreInstance`。
+- **Tailscale（独立组件）**：使用独立的 sing-box `1.14.9` 实例运行，组件下载与启动前均校验固定 SHA-256。管理 API 仅监听 loopback，随机 Bearer 凭证通过受保护文件传递；启动后经 gRPC 进行版本协商、状态订阅、设备探测与注销。身份目录独立于代理内核，断开保留身份，注销执行 Tailscale Logout；删除配置不会撤销控制台上的设备记录。
 
 ## 平台要求与构建
 
@@ -19,7 +19,7 @@ Windows、macOS 与 Linux 均支持组网连接。Tailscale 固定组件提供 x
 
 ### macOS / Linux 构建
 
-需要 Rust `1.95+`、C/C++ 工具链及 `protoc`，直接执行 `cargo build --workspace`。macOS 调试构建使用完整 DWARF 展开信息，避免静态链接 GPUI 与 EasyTier 后超出 compact unwind 偏移上限。
+需要 Rust `1.100+`、C/C++ 工具链及 `protoc`，直接执行 `cargo build --workspace`。macOS 调试构建使用完整 DWARF 展开信息，避免静态链接 GPUI 与 EasyTier 后超出 compact unwind 偏移上限。
 
 ### Windows 构建
 
@@ -49,7 +49,7 @@ powershell -NoProfile -File scripts/build-windows.ps1 -Action test
 
 EasyTier 需配置网络名称、网络密钥及入口节点地址；虚拟 IPv4 留空时由入口连接与对端发现自动分配，并支持可选的静态虚拟 IPv6（与虚拟 IPv4 并存）。若入口连通但未取得地址，请检查同网络设备是否在线，或填写网络内未占用的静态 IPv4，并核对入口协议、端口及网络名称（TCP 连通不代表握手完成）。默认配置不主动使用/发布出口，也不发布本机网段；远端子网与双栈出口转发同时支持 IPv4 与 IPv6。
 
-在「组网 → 添加网络」或已断开网络的「⋯ → 编辑」中点击右上角「高级设置」，可调整按网络生效的高级参数（对照 [EasyTier 官方配置表单](https://github.com/EasyTier/EasyTier/blob/8428a89d2dabc94c97d370ec607c6ca142473626/easytier-web/frontend-lib/src/components/Config.vue) 与[参数说明](https://easytier.cn/en/guide/network/configurations.html)）：
+在「组网 → 添加网络」或已断开网络的「⋯ → 编辑」中点击右上角「高级设置」，可调整按网络生效的高级参数（对照 [EasyTier 官方配置表单](https://github.com/EasyTier/EasyTier/blob/0d9c52b169dc2112687ddefcf571cd01d383193c/easytier-web/frontend-lib/src/components/Config.vue) 与[参数说明](https://easytier.cn/en/guide/network/configurations.html)）：
 
 | 类别 | 可选项 |
 | --- | --- |
@@ -179,4 +179,4 @@ xrose-cli mesh doctor
 
 > 注：以上受限测试不替代全流量代理 TUN、组网出口接管、跨网段真实流量及跨平台桌面环境的完整实机验收。离线配置与转发桥测试通过不表示已完成各平台的系统路由、DNS 和异常退出实机验证。
 
-上游参考：[EasyTier](https://github.com/EasyTier/EasyTier/tree/v2.6.4/easytier) · [sing-box Tailscale](https://sing-box.sagernet.org/configuration/endpoint/tailscale/) · [Wintun](https://www.wintun.net/)
+上游参考：[EasyTier](https://github.com/EasyTier/EasyTier/tree/v2.7.1/easytier) · [sing-box Tailscale](https://sing-box.sagernet.org/configuration/endpoint/tailscale/) · [Wintun](https://www.wintun.net/)

@@ -2,9 +2,9 @@
 //! missing peers never fall back to host sockets or host default routes.
 use super::MeshSecret;
 use crate::{Error, Result};
-use easytier::{
-    peers::{PeerPacketFilter, peer_manager::PeerManager},
-    tunnel::packet_def::{PacketType, ZCPacket},
+use easytier_core::{
+    packet::{PacketType, ZCPacket},
+    peers::{PeerPacketFilter, PeerPacketFilterResult, peer_manager::PeerManagerCore},
 };
 use parking_lot::Mutex;
 use smoltcp::wire::IpProtocol;
@@ -112,7 +112,13 @@ struct PacketSink {
 
 #[async_trait::async_trait]
 impl PeerPacketFilter for PacketSink {
-    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
+    async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> PeerPacketFilterResult {
+        self.process_packet(packet).into()
+    }
+}
+
+impl PacketSink {
+    fn process_packet(&self, packet: ZCPacket) -> Option<ZCPacket> {
         if !packet
             .peer_manager_header()
             .is_some_and(|h| h.packet_type == PacketType::Data as u8)
@@ -274,7 +280,7 @@ fn spawn_stack(
     gateway_ip: IpAddr,
     domain: socket2::Domain,
     route: GatewayRoute,
-    peer: Arc<PeerManager>,
+    peer: Arc<PeerManagerCore>,
     selected: tokio::sync::watch::Receiver<Option<u32>>,
 ) -> Result<(
     StackHandle,
@@ -344,7 +350,7 @@ fn spawn_stack(
 
 impl Gateway {
     pub async fn start(
-        peer: Arc<PeerManager>,
+        peer: Arc<PeerManagerCore>,
         address_v4: Option<ipnet::Ipv4Net>,
         address_v6: Option<ipnet::Ipv6Net>,
         port: u16,
@@ -802,17 +808,17 @@ mod tests {
             packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
             packet
         };
-        assert!(
+        assert!(matches!(
             sink.try_process_packet_from_peer(packet_v4(IpProtocol::Udp))
-                .await
-                .is_some()
-        );
+                .await,
+            PeerPacketFilterResult::Pass(_)
+        ));
         assert!(rx4.try_recv().is_err());
-        assert!(
+        assert!(matches!(
             sink.try_process_packet_from_peer(packet_v4(IpProtocol::Tcp))
-                .await
-                .is_none()
-        );
+                .await,
+            PeerPacketFilterResult::Consumed
+        ));
         assert!(rx4.try_recv().unwrap().is_ok());
 
         let packet_v6 = |protocol: IpProtocol| {
@@ -825,17 +831,17 @@ mod tests {
             packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
             packet
         };
-        assert!(
+        assert!(matches!(
             sink.try_process_packet_from_peer(packet_v6(IpProtocol::Tcp))
-                .await
-                .is_some()
-        );
+                .await,
+            PeerPacketFilterResult::Pass(_)
+        ));
         assert!(rx6.try_recv().is_err());
-        assert!(
+        assert!(matches!(
             sink.try_process_packet_from_peer(packet_v6(IpProtocol::Udp))
-                .await
-                .is_none()
-        );
+                .await,
+            PeerPacketFilterResult::Consumed
+        ));
         assert!(rx6.try_recv().unwrap().is_ok());
     }
 
@@ -919,10 +925,29 @@ mod tests {
     async fn published_peer_receives_gateway_packets_over_an_in_memory_mesh() {
         use crate::mesh::{MeshProfile, easytier::configuration};
         use easytier::{
-            common::{global_ctx::GlobalCtx, stun::MockStunInfoCollector},
-            peers::{create_packet_recv_chan, peer_manager::RouteAlgoType},
-            tunnel::ring::create_ring_tunnel_pair,
+            common::config::ConfigLoader,
+            instance::factory::{NativeCoreInstance, create_native_instance},
         };
+        use easytier_core::tunnel::ring::create_ring_tunnel_pair;
+
+        struct PacketCaptureFilter(tokio::sync::mpsc::UnboundedSender<ZCPacket>);
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for PacketCaptureFilter {
+            async fn try_process_packet_from_peer(
+                &self,
+                packet: ZCPacket,
+            ) -> PeerPacketFilterResult {
+                if packet
+                    .peer_manager_header()
+                    .is_some_and(|h| h.packet_type == PacketType::Data as u8)
+                {
+                    let _ = self.0.send(packet);
+                    PeerPacketFilterResult::Consumed
+                } else {
+                    PeerPacketFilterResult::Pass(packet)
+                }
+            }
+        }
 
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = MeshProfile {
@@ -944,36 +969,49 @@ mod tests {
             outbound_port: 0,
             ..client.clone()
         };
-        let manager = |profile| {
-            let ctx = Arc::new(GlobalCtx::new(configuration(profile).unwrap()));
-            ctx.replace_stun_info_collector(Box::new(MockStunInfoCollector {
-                udp_nat_type: Default::default(),
-            }));
-            let (tx, rx) = create_packet_recv_chan();
-            (Arc::new(PeerManager::new(RouteAlgoType::Ospf, ctx, tx)), rx)
+        let instance_for = |profile: &MeshProfile| -> Arc<NativeCoreInstance> {
+            let config = configuration(profile).unwrap();
+            config.set_peers(vec![]);
+            config.set_listeners(vec![]);
+            config.set_stun_servers(Some(vec![]));
+            config.set_tcp_stun_servers(Some(vec![]));
+            config.set_stun_servers_v6(Some(vec![]));
+            let mut flags = config.get_flags();
+            flags.no_tun = true;
+            flags.disable_p2p = true;
+            flags.disable_udp_hole_punching = true;
+            flags.disable_tcp_hole_punching = true;
+            flags.disable_upnp = true;
+            config.set_flags(flags);
+            create_native_instance(config).unwrap()
         };
-        let (local, _local_packets) = manager(&client);
-        let (remote, mut remote_packets) = manager(&exit);
+        let local = instance_for(&client);
+        let remote = instance_for(&exit);
+        let (remote_tx, mut remote_packets) = tokio::sync::mpsc::unbounded_channel();
         tokio::time::timeout(Duration::from_secs(15), async {
-            local.run().await.unwrap();
-            remote.run().await.unwrap();
+            local.start().await.unwrap();
+            remote.start().await.unwrap();
+            remote
+                .peer_manager()
+                .add_packet_process_pipeline(Box::new(PacketCaptureFilter(remote_tx)))
+                .await;
             let (a, b) = create_ring_tunnel_pair();
             let (client_conn, server_conn) = tokio::join!(
-                local.add_client_tunnel(a, false),
-                remote.add_tunnel_as_server(b, true)
+                local.peer_manager().add_client_tunnel(a),
+                remote.peer_manager().add_tunnel_as_server(b)
             );
             client_conn.unwrap();
             server_conn.unwrap();
-            let route = local.get_route();
+            let route = local.peer_manager().get_route();
             while !route
-                .get_peer_groups(remote.my_peer_id())
+                .get_peer_groups(remote.peer_id())
                 .iter()
                 .any(|g| g == "xrose-exit-node-v1")
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let gateway = Gateway::start(
-                local.clone(),
+                local.peer_manager().clone(),
                 Some(client.ipv4.parse().unwrap()),
                 None,
                 client.outbound_port,
@@ -982,7 +1020,7 @@ mod tests {
             )
             .await
             .unwrap();
-            gateway.set_exit_peer(Some(remote.my_peer_id()));
+            gateway.set_exit_peer(Some(remote.peer_id()));
             let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, client.outbound_port))
                 .await
                 .unwrap();
@@ -997,7 +1035,7 @@ mod tests {
             assert!(packet.peer_manager_header().unwrap().is_exit_node());
             assert_eq!(&packet.payload()[16..20], &[203, 0, 113, 5]);
             let bridge = Gateway::start(
-                local,
+                local.peer_manager().clone(),
                 Some(client.ipv4.parse().unwrap()),
                 None,
                 0,
@@ -1028,6 +1066,12 @@ mod tests {
                     break;
                 }
             }
+            drop(socket);
+            drop(forwards);
+            drop(bridge);
+            drop(gateway);
+            local.stop().await;
+            remote.stop().await;
         })
         .await
         .expect("exit discovery and SOCKS forwarding over the ring tunnel");
