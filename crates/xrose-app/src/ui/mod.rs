@@ -22,6 +22,7 @@ mod routing;
 mod settings;
 mod stun_diagnostics;
 mod subscriptions;
+mod tasks_popover;
 pub(crate) mod theme;
 mod title_controls;
 mod traffic_popover;
@@ -594,6 +595,10 @@ pub struct AppView {
     route_scroll_running: bool,
     node_selector: Option<Entity<node_selector::NodeSelector>>,
     pub(crate) traffic_popover_open: bool,
+    pub(crate) tasks_popover_open: bool,
+    pub(crate) mesh_tailremote_popover_open: bool,
+    pub(crate) ssh_dialog: Option<mesh::SshConnectDialogState>,
+    pub(crate) remote_desktop_dialog: Option<mesh::RemoteDesktopDialogState>,
     pub(crate) header_mesh_popover: Option<xrose_core::mesh::MeshProvider>,
     pub(crate) header_mesh_selected:
         std::collections::BTreeMap<xrose_core::mesh::MeshProvider, String>,
@@ -946,6 +951,10 @@ impl AppView {
             action_menu: None,
             node_selector: None,
             traffic_popover_open: false,
+            tasks_popover_open: false,
+            mesh_tailremote_popover_open: false,
+            ssh_dialog: None,
+            remote_desktop_dialog: None,
             header_mesh_popover: None,
             header_mesh_selected: std::collections::BTreeMap::new(),
             nodes_policy_popover_open: false,
@@ -1886,6 +1895,7 @@ impl AppView {
                                 .bg(p.hairline_border()),
                         )
                     })
+                    .child(self.header_tasks_popover(cx))
                     .child(self.header_privacy_toggle(cx))
                     .child(WindowControls::new(p)),
             )

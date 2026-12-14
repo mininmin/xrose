@@ -130,6 +130,12 @@ pub(super) enum Command {
     ReceiveFromPeer(String, String),
     ProbePeer(String, String),
     AddPeerForward(String, String),
+    MeshSshConnect(String, String),
+    MeshSshSettings(String, String),
+    MeshSendFiles(String, String),
+    MeshOpenRemoteDesktop(String, String),
+    MeshRemoteDesktopSettings(String, String),
+    MeshWakePeer(String, String),
     DeleteMesh(String),
     DeleteVersion(xrose_core::model::CoreKind, String),
     DeleteMcpGrant(String),
@@ -176,7 +182,11 @@ fn item(
 }
 
 impl AppView {
-    fn mesh_peer(&self, profile_id: &str, peer_id: &str) -> Option<(MeshProvider, &MeshPeer)> {
+    pub(super) fn mesh_peer(
+        &self,
+        profile_id: &str,
+        peer_id: &str,
+    ) -> Option<(MeshProvider, &MeshPeer)> {
         let network = self
             .snapshot
             .mesh
@@ -386,6 +396,71 @@ impl AppView {
                 let Some((provider, peer)) = self.mesh_peer(&profile_id, &peer_id) else {
                     return menu;
                 };
+                let net_state = self
+                    .snapshot
+                    .mesh
+                    .networks
+                    .iter()
+                    .find(|n| n.profile_id == profile_id);
+                let active =
+                    net_state.is_some_and(|n| n.phase == xrose_core::mesh::MeshPhase::Connected);
+                let dns_suffix = net_state.and_then(|n| n.dns_suffix.as_deref());
+                let can_ssh =
+                    active && peer.online && peer.ssh_host(provider, dns_suffix).is_some();
+                let can_rd = active
+                    && peer.online
+                    && peer.remote_desktop_host(provider, dns_suffix).is_some();
+                if can_ssh {
+                    menu = menu.item(item(
+                        &view,
+                        tr(lang, "在终端打开 SSH", "Open SSH in terminal"),
+                        true,
+                        Command::MeshSshConnect(profile_id.clone(), peer_id.clone()),
+                    ));
+                }
+                menu = menu.item(item(
+                    &view,
+                    tr(lang, "SSH 连接设置…", "SSH settings…"),
+                    true,
+                    Command::MeshSshSettings(profile_id.clone(), peer_id.clone()),
+                ));
+                if provider == xrose_core::mesh::MeshProvider::Tailscale && active && peer.online {
+                    menu = menu.item(item(
+                        &view,
+                        tr(lang, "发送文件 (Taildrop)…", "Send files (Taildrop)…"),
+                        true,
+                        Command::MeshSendFiles(profile_id.clone(), peer_id.clone()),
+                    ));
+                }
+                if can_rd {
+                    menu = menu.item(item(
+                        &view,
+                        tr(lang, "打开远程桌面", "Open remote desktop"),
+                        true,
+                        Command::MeshOpenRemoteDesktop(profile_id.clone(), peer_id.clone()),
+                    ));
+                }
+                menu = menu.item(item(
+                    &view,
+                    tr(lang, "远程桌面地址设置…", "Remote desktop URL…"),
+                    true,
+                    Command::MeshRemoteDesktopSettings(profile_id.clone(), peer_id.clone()),
+                ));
+                if !peer.online
+                    && (self.snapshot.tailremote.installed
+                        || peer
+                            .xrose
+                            .as_ref()
+                            .and_then(|x| x.tailremote_port)
+                            .is_some())
+                {
+                    menu = menu.item(item(
+                        &view,
+                        tr(lang, "唤醒设备 (WOL)", "Wake peer (WOL)"),
+                        true,
+                        Command::MeshWakePeer(profile_id.clone(), peer_id.clone()),
+                    ));
+                }
                 if peer.online && peer.xrose.is_some() {
                     menu = menu.item(item(
                         &view,
@@ -1679,6 +1754,12 @@ impl AppView {
                 | Command::ReceiveFromPeer(_, _)
                 | Command::ProbePeer(_, _)
                 | Command::AddPeerForward(_, _)
+                | Command::MeshSshConnect(_, _)
+                | Command::MeshSshSettings(_, _)
+                | Command::MeshSendFiles(_, _)
+                | Command::MeshOpenRemoteDesktop(_, _)
+                | Command::MeshRemoteDesktopSettings(_, _)
+                | Command::MeshWakePeer(_, _)
         ) && busy("core")
         {
             return;
@@ -1905,6 +1986,24 @@ impl AppView {
                 {
                     self.open_forward_editor(profile_id, None, Some(ip), window, cx);
                 }
+            }
+            Command::MeshSshConnect(profile_id, peer_id) => {
+                self.trigger_peer_ssh(profile_id, peer_id, window, cx);
+            }
+            Command::MeshSshSettings(profile_id, peer_id) => {
+                self.open_ssh_connect_dialog(profile_id, peer_id, false, window, cx);
+            }
+            Command::MeshSendFiles(profile_id, peer_id) => {
+                self.prompt_send_taildrop_files(profile_id, peer_id, window, cx);
+            }
+            Command::MeshOpenRemoteDesktop(profile_id, peer_id) => {
+                self.service.mesh_open_remote_desktop(&profile_id, &peer_id);
+            }
+            Command::MeshRemoteDesktopSettings(profile_id, peer_id) => {
+                self.open_remote_desktop_dialog(profile_id, peer_id, window, cx);
+            }
+            Command::MeshWakePeer(profile_id, peer_id) => {
+                self.service.mesh_wake_peer(&profile_id, &peer_id);
             }
             Command::DeleteService(id, old) => {
                 if let Err(e) = self.service.edit_mesh_service(&id, Some(&old), None) {

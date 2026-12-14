@@ -1171,8 +1171,8 @@ impl AppView {
                 p,
                 self.tr("Taildrop 接收目录（可选）", "Taildrop directory (optional)"),
                 self.tr(
-                    "填写本机绝对路径以保存接收文件；留空使用组件默认目录。",
-                    "Absolute local path for received files; leave blank for default.",
+                    "填写本机绝对路径以保存接收文件；留空默认保存到系统下载目录下的 Taildrop 文件夹。",
+                    "Absolute local path for received files; blank defaults to Downloads/Taildrop.",
                 ),
                 &self.mesh_form.ts_taildrop_dir,
                 FieldWidth::Full,

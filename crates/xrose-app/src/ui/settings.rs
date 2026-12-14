@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, Theme, ThemeMode as ComponentThemeMode};
+use gpui_kit::component::{ActiveTheme, Icon, Theme, ThemeMode as ComponentThemeMode, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::CoreKind;
@@ -1409,6 +1409,151 @@ impl AppView {
                                         else { self.tr("已是最新版本", "Up to date") }),
                                 }),
                         )
+                        .when(
+                            self.snapshot.tailremote.host_supported
+                                || self.snapshot.tailremote.download_supported
+                                || self.snapshot.tailremote.installed,
+                            |d| {
+                                let tr_status = self.snapshot.tailremote.clone();
+                                let tr_busy =
+                                    self.snapshot.busy.iter().any(|b| b == "tailremote");
+                                let (badge_label, badge_fg, badge_bg) = if tr_status.running {
+                                    (
+                                        self.tr("运行中", "Running"),
+                                        p.ok_text,
+                                        p.success.opacity(super::theme::SEMANTIC_ALPHA),
+                                    )
+                                } else if tr_status.installed {
+                                    (
+                                        self.tr("已安装", "Installed"),
+                                        p.fg,
+                                        p.row_bg(),
+                                    )
+                                } else {
+                                    (
+                                        self.tr("未安装", "Not installed"),
+                                        p.muted_fg,
+                                        p.row_bg(),
+                                    )
+                                };
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div().text_sm().text_color(p.fg).child(
+                                                        self.tr(
+                                                            "TailRemote 远程桌面主机（可选）",
+                                                            "TailRemote host (optional)",
+                                                        ),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div().text_xs().text_color(p.muted_fg).child(
+                                                        self.tr(
+                                                            "按需从 GitHub Release 下载并独立运行，不静态链接进 Xrose。",
+                                                            "Downloaded on demand from GitHub Release; never statically linked.",
+                                                        ),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(pill(badge_label, badge_fg, badge_bg))
+                                                .when_some(tr_status.version.clone(), |d, ver| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted_fg)
+                                                            .child(format!("v{ver}")),
+                                                    )
+                                                })
+                                                .when(
+                                                    !tr_status.installed
+                                                        && tr_status.download_supported,
+                                                    |d| {
+                                                        d.child(
+                                                            Button::new("settings-tailremote-install")
+                                                                .compact()
+                                                                .h(px(super::theme::CONTROL_HEIGHT))
+                                                                .primary()
+                                                                .disabled(tr_busy)
+                                                                .label(self.tr("安装", "Install"))
+                                                                .on_click(cx.listener(|this, _, _, _| {
+                                                                    this.service.install_tailremote();
+                                                                })),
+                                                        )
+                                                    },
+                                                )
+                                                .when(tr_status.installed, |d| {
+                                                    let running = tr_status.running;
+                                                    d.child(
+                                                        Button::new("settings-tailremote-toggle")
+                                                            .compact()
+                                                            .h(px(super::theme::CONTROL_HEIGHT))
+                                                            .disabled(tr_busy)
+                                                            .label(if running {
+                                                                self.tr("停止", "Stop")
+                                                            } else {
+                                                                self.tr("启动", "Start")
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                                if running {
+                                                                    this.service.stop_tailremote();
+                                                                } else {
+                                                                    this.service.start_tailremote();
+                                                                }
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("settings-tailremote-panel")
+                                                            .compact()
+                                                            .h(px(super::theme::CONTROL_HEIGHT))
+                                                            .disabled(tr_busy)
+                                                            .label(self.tr("面板", "Panel"))
+                                                            .on_click(cx.listener(|this, _, _, _| {
+                                                                this.service.open_tailremote_panel();
+                                                            })),
+                                                    )
+                                                    .when(tr_status.managed, |d| {
+                                                        d.child(
+                                                            Button::new("settings-tailremote-uninstall")
+                                                                .compact()
+                                                                .h(px(super::theme::CONTROL_HEIGHT))
+                                                                .custom(danger_button_style(&p, cx))
+                                                                .disabled(tr_busy)
+                                                                .label(self.tr("卸载", "Uninstall"))
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.open_tailremote_uninstall_dialog(window, cx);
+                                                                })),
+                                                        )
+                                                    })
+                                                }),
+                                        ),
+                                )
+                                .when_some(tr_status.error.clone(), |d, err| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.danger_text)
+                                            .whitespace_normal()
+                                            .child(err),
+                                    )
+                                })
+                            },
+                        )
                         .when_some(core_check.and_then(|c| c.error.clone()), |d, error| {
                             d.child(div().text_xs().text_color(p.warn_text).child(error))
                         })
@@ -1465,6 +1610,66 @@ impl AppView {
                                 })),
                         ),
                 )
+    }
+
+    fn open_tailremote_uninstall_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let Some(view) = view.upgrade() else {
+                return dialog;
+            };
+            view.update(cx, |this, cx| {
+                let p = palette(cx);
+                let lang = this.lang();
+                let cancel_view = cx.entity().downgrade();
+                let confirm_view = cx.entity().downgrade();
+                super::dialogs::dialog_shell(
+                    dialog,
+                    super::tr(lang, "卸载 TailRemote 组件", "Uninstall TailRemote"),
+                    super::theme::DIALOG_WIDTH,
+                    &p,
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted_fg)
+                        .whitespace_normal()
+                        .child(super::tr(
+                            lang,
+                            "将停止本机 TailRemote 主机进程并移除由 Xrose 托管的二进制文件，组网设备和 SSH 设置不受影响。",
+                            "Stops the local TailRemote host and removes the managed binary. Mesh profiles and SSH preferences are kept.",
+                        )),
+                )
+                .footer(super::dialogs::dialog_footer(
+                    &p,
+                    None,
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("tailremote-uninstall-cancel")
+                                .label(super::tr(lang, "取消", "Cancel"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = cancel_view.update(cx, |_, cx| {
+                                        window.close_dialog(cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("tailremote-uninstall-confirm")
+                                .custom(danger_button_style(&p, cx))
+                                .label(super::tr(lang, "确认卸载", "Uninstall"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = confirm_view.update(cx, |this, cx| {
+                                        this.service.uninstall_tailremote();
+                                        window.close_dialog(cx);
+                                    });
+                                }),
+                        ),
+                ))
+            })
+        });
     }
 
     pub(super) fn settings_helper_card(&self, cx: &mut Context<Self>) -> Div {

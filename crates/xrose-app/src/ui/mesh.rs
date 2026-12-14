@@ -1,6 +1,7 @@
 //! Mesh configuration and cached runtime state. All work goes through AppService.
 mod advanced;
 mod forwards;
+mod peer_actions;
 use super::{
     AppView,
     menus::{self, MenuTarget},
@@ -21,6 +22,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+pub(crate) use peer_actions::{RemoteDesktopDialogState, SshConnectDialogState};
 use xrose_core::mesh::{
     EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
     EasyTierAclProtocol, EasyTierAclRule, EasyTierOptions, EasyTierSecureMode, EasyTierVpnPortal,
@@ -1708,18 +1710,26 @@ impl AppView {
             }
             let taildrop_total =
                 state.taildrop_waiting + state.taildrop_receiving + state.taildrop_unread;
-            if taildrop_total > 0 {
-                let summary = if self.lang() == Language::Zh {
-                    format!(
-                        "待收 {} · 接收中 {} · 未读 {}",
-                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
-                    )
+            let taildrop_dir = state.taildrop_dir.clone();
+            if taildrop_total > 0 || taildrop_dir.is_some() {
+                let summary = if taildrop_total > 0 {
+                    if self.lang() == Language::Zh {
+                        format!(
+                            "待收 {} · 接收中 {} · 未读 {}",
+                            state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                        )
+                    } else {
+                        format!(
+                            "Waiting {} · Receiving {} · Unread {}",
+                            state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                        )
+                    }
                 } else {
-                    format!(
-                        "Waiting {} · Receiving {} · Unread {}",
-                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
-                    )
+                    self.tr("已就绪 · 暂无待收文件", "Ready · No incoming files")
+                        .to_string()
                 };
+                let open_dir_profile = taildrop_dir.clone();
+                let mark_profile_id = profile.id.clone();
                 grid = grid.child(
                     div().col_span(2).min_w(px(0.)).child(
                         div()
@@ -1729,11 +1739,50 @@ impl AppView {
                             .child(div().text_xs().text_color(p.muted_fg).child("Taildrop"))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .py_1()
-                                    .child(summary),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .py_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.fg)
+                                            .child(summary),
+                                    )
+                                    .when_some(open_dir_profile, |d, dir| {
+                                        d.child(
+                                            Button::new(SharedString::from(format!(
+                                                "taildrop-open-{}",
+                                                profile.id
+                                            )))
+                                            .compact()
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::FolderOpen)
+                                            .label(self.tr("打开目录", "Open folder"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.service.open_path(&dir);
+                                            })),
+                                        )
+                                    })
+                                    .when(state.taildrop_unread > 0, |d| {
+                                        d.child(
+                                            Button::new(SharedString::from(format!(
+                                                "taildrop-read-{}",
+                                                profile.id
+                                            )))
+                                            .compact()
+                                            .small()
+                                            .ghost()
+                                            .label(self.tr("标为已读", "Mark read"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.service
+                                                    .mesh_mark_taildrop_read(&mark_profile_id);
+                                            })),
+                                        )
+                                    }),
                             ),
                     ),
                 );
@@ -1747,11 +1796,13 @@ impl AppView {
         profile_id: &str,
         provider: MeshProvider,
         active: bool,
-        peers: &[MeshPeer],
+        state: &MeshRuntimeView,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let peers = &state.peers;
+        let dns_suffix = state.dns_suffix.as_deref();
         let lang = self.lang();
         if peers.is_empty() {
             return div()
@@ -1838,9 +1889,89 @@ impl AppView {
             } else {
                 self.tr("展开链路详情", "Expand link details")
             };
+            let hover_group: SharedString = SharedString::from(format!("hover-{peer_id}"));
+            let can_ssh = active && peer.online && peer.ssh_host(provider, dns_suffix).is_some();
+            let can_taildrop = provider == MeshProvider::Tailscale && active && peer.online;
+            let can_remote_desktop =
+                active && peer.online && peer.remote_desktop_host(provider, dns_suffix).is_some();
+            let has_ssh_prefs = self
+                .snapshot
+                .mesh_peer_prefs
+                .contains_key(&xrose_core::mesh::peer_pref_key(profile_id, &peer.id));
+            let ssh_label = if has_ssh_prefs {
+                tr(lang, "快捷 SSH 连接", "Quick SSH connect")
+            } else {
+                tr(lang, "终端 SSH 连接…", "Open SSH in terminal…")
+            };
+            let pid_ssh = profile_id.to_owned();
+            let peer_ssh = peer.id.clone();
+            let pid_send = profile_id.to_owned();
+            let peer_send = peer.id.clone();
+            let pid_rd = profile_id.to_owned();
+            let peer_rd = peer.id.clone();
+            let quick_actions = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .opacity(0.)
+                .group_hover(hover_group.clone(), |s| s.opacity(1.))
+                .when(can_ssh, |d| {
+                    d.child(
+                        icon_button(
+                            SharedString::from(format!("{peer_id}-ssh")),
+                            IconName::Terminal,
+                            ssh_label,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.trigger_peer_ssh(
+                                    pid_ssh.clone(),
+                                    peer_ssh.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
+                .when(can_taildrop, |d| {
+                    d.child(
+                        icon_button(
+                            SharedString::from(format!("{peer_id}-taildrop")),
+                            IconName::Send,
+                            tr(lang, "发送文件 (Taildrop)", "Send files (Taildrop)"),
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.prompt_send_taildrop_files(
+                                    pid_send.clone(),
+                                    peer_send.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
+                .when(can_remote_desktop, |d| {
+                    d.child(
+                        icon_button(
+                            SharedString::from(format!("{peer_id}-desktop")),
+                            IconName::Monitor,
+                            tr(lang, "打开远程桌面", "Open remote desktop"),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.service.mesh_open_remote_desktop(&pid_rd, &peer_rd);
+                        })),
+                    )
+                });
             members = members.child(
                 div()
                     .id(SharedString::from(peer_id.clone()))
+                    .group(hover_group)
                     .flex()
                     .items_center()
                     .gap_3()
@@ -1929,6 +2060,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(quick_actions)
                             .when_some(peer.latency_ms, |d, ms| {
                                 let rtt_color = super::theme::latency_color_ms(
                                     p,
@@ -2157,7 +2289,7 @@ impl AppView {
         if section_sample.mounted {
             let content = match active_tab {
                 MeshCardTab::Devices => {
-                    self.mesh_peers_list(&profile.id, provider, active, &state.peers, p, window, cx)
+                    self.mesh_peers_list(&profile.id, provider, active, state, p, window, cx)
                 }
                 MeshCardTab::Forwards => self.mesh_profile_forwards(profile, p, cx),
             };
@@ -2230,6 +2362,9 @@ impl AppView {
                                                 }
                                             })),
                                     )
+                                })
+                                .when_some(self.mesh_tailremote_header_popover(cx), |d, pop| {
+                                    d.child(pop)
                                 })
                                 .child(
                                     Button::new("mesh-new")

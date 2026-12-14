@@ -170,6 +170,18 @@ pub(super) fn badges(
     if provider == MeshProvider::Tailscale && peer.tailscale_ssh {
         row = row.child(pill("Tailscale SSH", p.info, p.info.opacity(0.1)));
     }
+    if peer
+        .xrose
+        .as_ref()
+        .and_then(|x| x.tailremote_port)
+        .is_some()
+    {
+        row = row.child(pill(
+            tr(lang, "远程桌面", "Remote Desktop"),
+            p.info,
+            p.info.opacity(0.1),
+        ));
+    }
     if let Some((path_label, direct)) = peer_connection_badge(peer, lang, hide_ips, suffixes) {
         let color = if direct { p.ok_text } else { p.warn_text };
         row = row.child(pill(path_label, color, color.opacity(0.1)));
