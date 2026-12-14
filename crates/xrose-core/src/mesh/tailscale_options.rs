@@ -68,7 +68,7 @@ impl std::fmt::Debug for ControlProxySpec {
     }
 }
 
-fn is_safe_taildrop_path(dir: &str) -> bool {
+pub(crate) fn is_safe_taildrop_path(dir: &str) -> bool {
     let path = Path::new(dir);
     if !path.is_absolute() {
         return false;
@@ -108,7 +108,31 @@ fn is_safe_taildrop_path(dir: &str) -> bool {
     true
 }
 
+pub fn default_taildrop_directory(paths: &crate::paths::AppPaths) -> std::path::PathBuf {
+    if std::env::var_os("XROSE_HOME").is_none()
+        && !paths.is_portable_data()
+        && let Some(downloads) =
+            directories::UserDirs::new().and_then(|u| u.download_dir().map(|d| d.join("Taildrop")))
+        && downloads.to_str().is_some_and(is_safe_taildrop_path)
+    {
+        return downloads;
+    }
+    paths.data_dir.join("taildrop")
+}
+
 impl TailscaleOptions {
+    pub fn effective_taildrop_directory(
+        &self,
+        paths: &crate::paths::AppPaths,
+    ) -> std::path::PathBuf {
+        let trimmed = self.taildrop_directory.trim();
+        if !trimmed.is_empty() {
+            std::path::PathBuf::from(trimmed)
+        } else {
+            default_taildrop_directory(paths)
+        }
+    }
+
     pub fn summary(&self) -> TailscaleOptionsView {
         TailscaleOptionsView {
             has_auth_key: !self.auth_key.0.is_empty(),

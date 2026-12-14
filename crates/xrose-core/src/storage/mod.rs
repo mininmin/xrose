@@ -5,6 +5,7 @@ mod health;
 mod mesh_sync;
 mod traffic_statistics;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -275,6 +276,39 @@ impl Store {
         self.conn
             .lock()
             .execute("DELETE FROM mesh_profiles WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn mesh_peer_prefs(&self) -> Result<BTreeMap<String, crate::mesh::MeshPeerPrefs>> {
+        let raw: Option<String> = self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'mesh_peer_prefs'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(BTreeMap::new());
+        };
+        let json = self.secrets.decrypt(&raw)?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    pub fn save_mesh_peer_prefs(
+        &self,
+        prefs: &BTreeMap<String, crate::mesh::MeshPeerPrefs>,
+    ) -> Result<()> {
+        let payload = self.secrets.encrypt(&serde_json::to_string(prefs)?);
+        if !SecretBox::is_encrypted(&payload) {
+            return Err(Error::other("设备连接设置加密失败"));
+        }
+        self.conn.lock().execute(
+            "INSERT INTO app_state (key, value) VALUES ('mesh_peer_prefs', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![payload],
+        )?;
         Ok(())
     }
 
@@ -1158,5 +1192,33 @@ mod tests {
                 version
             );
         }
+    }
+
+    #[test]
+    fn mesh_peer_prefs_round_trip_encrypted() {
+        let (store, _dir) = store();
+        assert!(store.mesh_peer_prefs().unwrap().is_empty());
+        let mut prefs = BTreeMap::new();
+        prefs.insert(
+            "prof1:peer1".into(),
+            crate::mesh::MeshPeerPrefs {
+                ssh_user: "deploy".into(),
+                ssh_port: 2222,
+                tailremote_url: "https://demo.example.ts.net:7443".into(),
+            },
+        );
+        store.save_mesh_peer_prefs(&prefs).unwrap();
+        let raw: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'mesh_peer_prefs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(SecretBox::is_encrypted(&raw));
+        assert!(!raw.contains("deploy"));
+        assert_eq!(store.mesh_peer_prefs().unwrap(), prefs);
     }
 }

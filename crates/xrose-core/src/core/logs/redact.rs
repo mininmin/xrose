@@ -300,6 +300,26 @@ impl RedactionRules {
         }
     }
 
+    pub(crate) fn url_with_token(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.secret(trimmed);
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Some(host) = parsed.host_str()
+                && !host.is_empty()
+            {
+                self.host(host, true);
+            }
+            if let Some(query) = parsed.query()
+                && !query.is_empty()
+            {
+                self.secret(query);
+            }
+        }
+    }
+
     pub(crate) fn build(self) -> Result<LogRedactor> {
         let literals: Vec<_> = self.literals.into_iter().collect();
         let matcher = AhoCorasick::builder()

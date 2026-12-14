@@ -26,6 +26,8 @@ pub mod settings;
 pub mod storage;
 pub mod subscription;
 pub mod system;
+pub mod tailremote;
+pub mod tasks;
 pub mod trace;
 pub mod traffic_statistics;
 pub mod updates;

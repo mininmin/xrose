@@ -32,6 +32,8 @@ pub enum MeshCommand {
         sync_password: MeshSecret,
         #[serde(default)]
         exit_bridge: Option<super::ExitBridge>,
+        #[serde(default)]
+        taildrop_directory: Option<PathBuf>,
     },
     Inspect,
     ProbeProfile {
@@ -57,6 +59,24 @@ pub enum MeshCommand {
     Probe {
         provider: MeshProvider,
         ip: String,
+    },
+    SendTaildrop {
+        profile_id: String,
+        transfer_id: String,
+        peer_id: String,
+        files: Vec<PathBuf>,
+    },
+    CancelTaildropSend {
+        profile_id: String,
+        transfer_id: String,
+    },
+    CancelTaildropReceive {
+        profile_id: String,
+        sender_id: String,
+        file_name: String,
+    },
+    MarkTaildropRead {
+        profile_id: String,
     },
     StopAll,
 }
@@ -96,6 +116,8 @@ pub struct Bootstrap {
     pub profile: MeshProfile,
     pub directory: PathBuf,
     pub tailscale_binary: Option<PathBuf>,
+    #[serde(default)]
+    pub taildrop_directory: Option<PathBuf>,
     pub baseline: super::platform::NetworkBaseline,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +132,19 @@ pub enum WorkerCommand {
         id: String,
         rules: super::ForwardRules,
     },
+    SendTaildrop {
+        transfer_id: String,
+        peer_id: String,
+        files: Vec<PathBuf>,
+    },
+    CancelTaildropSend {
+        transfer_id: String,
+    },
+    CancelTaildropReceive {
+        sender_id: String,
+        file_name: String,
+    },
+    MarkTaildropRead,
 }
 
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
@@ -316,6 +351,7 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             sync_port,
             sync_password,
             exit_bridge,
+            taildrop_directory,
         } => {
             profile.validate()?;
             if profile.advertise_exit_node && profile.exit_routing == super::ExitRoutingMode::Rules
@@ -422,6 +458,7 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 profile: profile.clone(),
                 directory: directory.clone(),
                 tailscale_binary: tailscale_binary.clone(),
+                taildrop_directory: taildrop_directory.clone(),
                 baseline,
             };
             let wire = serde_json::to_vec(&bootstrap)?;
@@ -544,6 +581,72 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 .get(provider)
                 .ok_or_else(|| Error::other("组网未连接"))?;
             w.probe(ip)?;
+        }
+        MeshCommand::SendTaildrop {
+            profile_id,
+            transfer_id,
+            peer_id,
+            files,
+        } => {
+            if transfer_id.trim().is_empty()
+                || peer_id.trim().is_empty()
+                || files.is_empty()
+                || files.len() > 64
+            {
+                return Err(Error::config("Taildrop 发送请求无效"));
+            }
+            let worker = session
+                .workers
+                .values()
+                .find(|w| {
+                    let s = w.state.lock();
+                    s.profile_id == *profile_id && s.provider == MeshProvider::Tailscale
+                })
+                .ok_or_else(|| Error::other("Tailscale 网络未连接"))?;
+            worker.send(WorkerCommand::SendTaildrop {
+                transfer_id: transfer_id.clone(),
+                peer_id: peer_id.clone(),
+                files: files.clone(),
+            })?;
+        }
+        MeshCommand::CancelTaildropSend {
+            profile_id,
+            transfer_id,
+        } => {
+            if let Some(worker) = session.workers.values().find(|w| {
+                let s = w.state.lock();
+                s.profile_id == *profile_id && s.provider == MeshProvider::Tailscale
+            }) {
+                let _ = worker.send(WorkerCommand::CancelTaildropSend {
+                    transfer_id: transfer_id.clone(),
+                });
+            }
+        }
+        MeshCommand::CancelTaildropReceive {
+            profile_id,
+            sender_id,
+            file_name,
+        } => {
+            let worker = session
+                .workers
+                .values()
+                .find(|w| {
+                    let s = w.state.lock();
+                    s.profile_id == *profile_id && s.provider == MeshProvider::Tailscale
+                })
+                .ok_or_else(|| Error::other("Tailscale 网络未连接"))?;
+            worker.send(WorkerCommand::CancelTaildropReceive {
+                sender_id: sender_id.clone(),
+                file_name: file_name.clone(),
+            })?;
+        }
+        MeshCommand::MarkTaildropRead { profile_id } => {
+            if let Some(worker) = session.workers.values().find(|w| {
+                let s = w.state.lock();
+                s.profile_id == *profile_id && s.provider == MeshProvider::Tailscale
+            }) {
+                let _ = worker.send(WorkerCommand::MarkTaildropRead);
+            }
         }
     }
     let reply = MeshReply {

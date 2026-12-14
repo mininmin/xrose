@@ -91,10 +91,21 @@ impl MeshController {
         for bridge in self.exit_bridges.read().values() {
             rules.secret(&bridge.password.0);
         }
+        let default_taildrop = super::tailscale_options::default_taildrop_directory(&self.paths);
+        if let Some(raw) = default_taildrop.to_str()
+            && !raw.is_empty()
+        {
+            rules.path(std::path::Path::new(raw), "$XROSE_TAILDROP_DEFAULT");
+        }
         for profile in self.profiles.read().iter() {
             rules.mesh_profile(profile);
         }
         for network in self.networks.read().iter() {
+            if let Some(dir) = &network.taildrop_dir
+                && !dir.trim().is_empty()
+            {
+                rules.path(std::path::Path::new(dir), "$XROSE_TAILDROP");
+            }
             if let Some(suffix) = &network.dns_suffix {
                 rules.host(suffix, true);
             }
@@ -557,6 +568,19 @@ impl MeshController {
         let driver_archive = super::driver::install(&self.paths, _network).await?;
         #[cfg(not(windows))]
         let driver_archive = std::path::PathBuf::new();
+        let taildrop_directory = if profile.provider == MeshProvider::Tailscale {
+            let dir = profile.tailscale.effective_taildrop_directory(&self.paths);
+            if let Some(raw) = dir.to_str()
+                && super::tailscale_options::is_safe_taildrop_path(raw)
+            {
+                std::fs::create_dir_all(&dir).map_err(|e| crate::error::io_context(&dir, e))?;
+                Some(dir)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let provider = profile.provider;
         let exit_bridge = self.exit_bridges.read().get(&id).cloned();
         self.send(MeshCommand::Start {
@@ -566,6 +590,7 @@ impl MeshController {
             sync_password: self.sync_password.clone(),
             sync_port: self.sync_port.load(std::sync::atomic::Ordering::Acquire),
             driver_archive,
+            taildrop_directory,
         })
         .await?;
         // A spawned worker is not a started backend. Wait for the startup
@@ -615,8 +640,68 @@ impl MeshController {
     pub async fn probe(&self, provider: MeshProvider, ip: String) -> Result<()> {
         self.send(MeshCommand::Probe { provider, ip }).await
     }
+    pub async fn send_taildrop(
+        &self,
+        profile_id: &str,
+        transfer_id: &str,
+        peer_id: &str,
+        files: Vec<std::path::PathBuf>,
+    ) -> Result<()> {
+        self.send(MeshCommand::SendTaildrop {
+            profile_id: profile_id.to_owned(),
+            transfer_id: transfer_id.to_owned(),
+            peer_id: peer_id.to_owned(),
+            files,
+        })
+        .await
+        .map_err(|err| {
+            let text = err.to_string();
+            if text.contains("请求格式无效") || text.contains("不兼容") {
+                Error::other("请先在「设置 → 提权助手」更新提权助手后再使用 Taildrop 发送功能")
+            } else {
+                err
+            }
+        })
+    }
+    pub async fn cancel_taildrop_send(&self, profile_id: &str, transfer_id: &str) -> Result<()> {
+        self.send(MeshCommand::CancelTaildropSend {
+            profile_id: profile_id.to_owned(),
+            transfer_id: transfer_id.to_owned(),
+        })
+        .await
+    }
+    pub async fn cancel_taildrop_receive(
+        &self,
+        profile_id: &str,
+        sender_id: &str,
+        file_name: &str,
+    ) -> Result<()> {
+        self.send(MeshCommand::CancelTaildropReceive {
+            profile_id: profile_id.to_owned(),
+            sender_id: sender_id.to_owned(),
+            file_name: file_name.to_owned(),
+        })
+        .await
+    }
+    pub async fn mark_taildrop_read(&self, profile_id: &str) -> Result<()> {
+        self.send(MeshCommand::MarkTaildropRead {
+            profile_id: profile_id.to_owned(),
+        })
+        .await
+    }
     pub async fn install(&self, network: &crate::updates::UpdateNetwork) -> Result<()> {
-        super::tailscale::install(&self.paths, network).await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.install_with_progress(network, &cancel, |_, _, _| {})
+            .await
+    }
+
+    pub(crate) async fn install_with_progress(
+        &self,
+        network: &crate::updates::UpdateNetwork,
+        cancel: &tokio_util::sync::CancellationToken,
+        on_progress: impl FnMut(u64, Option<u64>, Option<u64>),
+    ) -> Result<()> {
+        super::tailscale::install_with_progress(&self.paths, network, cancel, on_progress).await?;
         *self.installed.write() = true;
         Ok(())
     }

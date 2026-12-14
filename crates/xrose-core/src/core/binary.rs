@@ -419,15 +419,43 @@ impl BinaryManager {
         sha_expected: Option<String>,
         network: &crate::updates::UpdateNetwork,
     ) -> Result<BinaryRecord> {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.install_from_url_with_progress(
+            core,
+            version,
+            url,
+            sha_expected,
+            network,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+    }
+
+    pub async fn install_from_url_with_progress(
+        &self,
+        core: CoreKind,
+        version: &str,
+        url: &str,
+        sha_expected: Option<String>,
+        network: &crate::updates::UpdateNetwork,
+        cancel: &tokio_util::sync::CancellationToken,
+        on_progress: impl FnMut(u64, Option<u64>, Option<u64>),
+    ) -> Result<BinaryRecord> {
         let client = network.client(std::time::Duration::from_secs(300))?;
-        let response = client.get(url).send().await?;
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::binary("下载已取消")),
+            resp = client.get(url).send() => resp?,
+        };
         if !response.status().is_success() {
             return Err(Error::binary(format!(
                 "下载失败：HTTP {}",
                 response.status()
             )));
         }
-        let bytes = response.bytes().await?;
+        let bytes =
+            crate::updates::download_bytes_with_progress(response, cancel, on_progress).await?;
         let extension = if url.to_ascii_lowercase().contains(".tar.gz") {
             ".tar.gz"
         } else if url.to_ascii_lowercase().contains(".tgz") {

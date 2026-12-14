@@ -435,12 +435,56 @@ pub async fn check_app_update(
     }))
 }
 
-/// Download only assets actually referenced by the generated Xray config.
-pub async fn ensure_xray_geo(
-    config: &serde_json::Value,
-    dir: &Path,
-    network: &UpdateNetwork,
-) -> Result<()> {
+/// Stream an HTTP response body while reporting throttled byte progress and honoring cancellation.
+pub(crate) async fn download_bytes_with_progress(
+    response: reqwest::Response,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut on_progress: impl FnMut(u64, Option<u64>, Option<u64>),
+) -> Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    if cancel.is_cancelled() {
+        return Err(Error::other("下载已取消"));
+    }
+    let total = response.content_length();
+    let mut out = total
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| Vec::with_capacity(n.min(64 * 1024 * 1024)))
+        .unwrap_or_default();
+    let mut stream = response.bytes_stream();
+    let started = std::time::Instant::now();
+    let mut last_emit = started;
+    let mut downloaded: u64 = 0;
+    on_progress(0, total, None);
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::other("下载已取消")),
+            item = stream.next() => item,
+        };
+        match chunk {
+            Some(Ok(bytes)) => {
+                downloaded = downloaded.saturating_add(bytes.len() as u64);
+                out.extend_from_slice(&bytes);
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    let elapsed = started.elapsed();
+                    let speed = (elapsed >= Duration::from_millis(200) && downloaded > 0)
+                        .then(|| (downloaded as f64 / elapsed.as_secs_f64()) as u64);
+                    on_progress(downloaded, total, speed);
+                    last_emit = std::time::Instant::now();
+                }
+            }
+            Some(Err(err)) => return Err(err.into()),
+            None => break,
+        }
+    }
+    let elapsed = started.elapsed();
+    let speed = (elapsed >= Duration::from_millis(50) && downloaded > 0)
+        .then(|| (downloaded as f64 / elapsed.as_secs_f64()) as u64);
+    on_progress(downloaded, total.or(Some(downloaded)), speed);
+    Ok(out)
+}
+
+pub(crate) fn missing_xray_geo_files(config: &serde_json::Value, dir: &Path) -> Vec<&'static str> {
     fn needs(value: &serde_json::Value, prefix: &str) -> bool {
         match value {
             serde_json::Value::String(s) => s.starts_with(prefix),
@@ -449,26 +493,65 @@ pub async fn ensure_xray_geo(
             _ => false,
         }
     }
+    let mut missing = Vec::new();
     for (prefix, file) in [("geoip:", "geoip.dat"), ("geosite:", "geosite.dat")] {
         let target = dir.join(file);
-        if !needs(config, prefix) || std::fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
-            continue;
+        if needs(config, prefix) && !std::fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
+            missing.push(file);
         }
+    }
+    missing
+}
+
+/// Download only assets actually referenced by the generated Xray config.
+pub async fn ensure_xray_geo(
+    config: &serde_json::Value,
+    dir: &Path,
+    network: &UpdateNetwork,
+) -> Result<()> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    ensure_xray_geo_with_progress(config, dir, network, &cancel, |_, _, _, _, _, _| {}).await
+}
+
+pub(crate) async fn ensure_xray_geo_with_progress(
+    config: &serde_json::Value,
+    dir: &Path,
+    network: &UpdateNetwork,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut on_progress: impl FnMut(u32, u32, &str, u64, Option<u64>, Option<u64>),
+) -> Result<()> {
+    let missing = missing_xray_geo_files(config, dir);
+    let total_items = missing.len() as u32;
+    for (index, file) in missing.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(Error::other("下载已取消"));
+        }
+        let target = dir.join(file);
         let url = format!(
             "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/{file}"
         );
-        let bytes = network
-            .client(Duration::from_secs(30))?
+        let response = network
+            .client(Duration::from_secs(120))?
             .get(url)
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .error_for_status()?;
+        let bytes = download_bytes_with_progress(response, cancel, |done, total, speed| {
+            on_progress(index as u32, total_items, file, done, total, speed);
+        })
+        .await?;
         if bytes.is_empty() {
             return Err(Error::binary(format!("{file} 下载内容为空，请重试")));
         }
         atomic_write(&target, &bytes)?;
+        on_progress(
+            (index + 1) as u32,
+            total_items,
+            file,
+            bytes.len() as u64,
+            Some(bytes.len() as u64),
+            None,
+        );
     }
     Ok(())
 }
@@ -532,6 +615,8 @@ async fn update_rule_set(
     client: &reqwest::Client,
     meta: &BTreeMap<String, String>,
     state: &mut RuleSetUpdate,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut on_progress: impl FnMut(u64, Option<u64>, Option<u64>),
 ) -> Result<()> {
     let mut request = client.get(&set.url);
     let source = sha256_bytes(set.url.as_bytes());
@@ -544,7 +629,11 @@ async fn update_rule_set(
             request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
         }
     }
-    let response = request.send().await?;
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Error::other("下载已取消")),
+        resp = request.send() => resp?,
+    };
     if response.status() == reqwest::StatusCode::NOT_MODIFIED && same_source {
         state.status = "not-modified".into();
         return Ok(());
@@ -561,7 +650,10 @@ async fn update_rule_set(
             metadata.insert(name, value.to_owned());
         }
     }
-    let bytes = response.bytes().await?;
+    let bytes = download_bytes_with_progress(response, cancel, |done, total, speed| {
+        on_progress(done, total, speed);
+    })
+    .await?;
     if bytes.is_empty() {
         return Err(Error::other("下载内容为空，请检查规则集来源并重试"));
     }
@@ -593,9 +685,34 @@ pub(crate) async fn sync_rule_sets_reporting(
     network: &UpdateNetwork,
     mut report: impl FnMut(&RuleSetUpdate),
 ) -> Vec<RuleSetUpdate> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    sync_rule_sets_with_progress(
+        rule_sets,
+        dir,
+        network,
+        &cancel,
+        |result| report(result),
+        |_, _, _, _, _, _| {},
+    )
+    .await
+}
+
+pub(crate) async fn sync_rule_sets_with_progress(
+    rule_sets: &[crate::model::RuleSet],
+    dir: &Path,
+    network: &UpdateNetwork,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut report: impl FnMut(&RuleSetUpdate),
+    mut on_progress: impl FnMut(u32, u32, &str, u64, Option<u64>, Option<u64>),
+) -> Vec<RuleSetUpdate> {
     let mut results = Vec::with_capacity(rule_sets.len());
-    let client = network.client(Duration::from_secs(30));
-    for set in rule_sets {
+    let total_items = rule_sets.len() as u32;
+    let client = network.client(Duration::from_secs(60));
+    for (index, set) in rule_sets.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        on_progress(index as u32, total_items, &set.tag, 0, None, None);
         if !crate::route::transfer::safe_tag(&set.tag) {
             let state = RuleSetUpdate {
                 tag: set.tag.clone(),
@@ -613,10 +730,20 @@ pub(crate) async fn sync_rule_sets_reporting(
             ..Default::default()
         });
         let error = match &client {
-            Ok(client) => update_rule_set(set, dir, client, &meta, &mut state)
-                .await
-                .err()
-                .map(|e| e.to_string()),
+            Ok(client) => update_rule_set(
+                set,
+                dir,
+                client,
+                &meta,
+                &mut state,
+                cancel,
+                |done, total, speed| {
+                    on_progress(index as u32, total_items, &set.tag, done, total, speed);
+                },
+            )
+            .await
+            .err()
+            .map(|e| e.to_string()),
             Err(error) => Some(error.to_string()),
         };
         if error.is_some() {
@@ -624,6 +751,14 @@ pub(crate) async fn sync_rule_sets_reporting(
             state.error = error;
         }
         report(&state);
+        on_progress(
+            (index + 1) as u32,
+            total_items,
+            &set.tag,
+            state.bytes,
+            Some(state.bytes),
+            None,
+        );
         results.push(state);
     }
     results
@@ -924,5 +1059,62 @@ mod tests {
         };
         assert!(pick_asset(CoreKind::Xray, &release).is_some());
         assert!(pick_asset(CoreKind::SingBox, &release).is_some());
+    }
+
+    #[tokio::test]
+    async fn streaming_download_reports_progress_and_honors_cancellation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let payload = vec![b'x'; 4096];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let socket = reader.into_inner();
+                let mut socket = socket;
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+            }
+        });
+        let client = crate::http_client_builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut updates = Vec::new();
+        let bytes = download_bytes_with_progress(resp, &cancel, |done, total, _| {
+            updates.push((done, total));
+        })
+        .await
+        .unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert_eq!(updates.last().copied(), Some((4096, Some(4096))));
+
+        let resp2 = client
+            .get(format!("http://{addr}/cancel"))
+            .send()
+            .await
+            .unwrap();
+        cancel.cancel();
+        let err = download_bytes_with_progress(resp2, &cancel, |_, _, _| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("取消"));
+        server.await.unwrap();
     }
 }

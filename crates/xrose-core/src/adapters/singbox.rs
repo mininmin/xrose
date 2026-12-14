@@ -4488,6 +4488,8 @@ mod tests {
             MeshProfile, MeshProvider, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
         };
         let dir = tempfile::tempdir().unwrap();
+        let taildrop_dir = dir.path().join("taildrop");
+        let taildrop_str = taildrop_dir.display().to_string();
         let mut profile = MeshProfile {
             provider: MeshProvider::Tailscale,
             tailscale: TailscaleOptions {
@@ -4500,7 +4502,7 @@ mod tests {
                     disable_sftp: false,
                     disable_forwarding: true,
                 },
-                taildrop_directory: "/var/tmp/taildrop".into(),
+                taildrop_directory: taildrop_str.clone(),
                 listen_port: 41641,
                 relay_server_port: Some(40000),
                 relay_server_static_endpoints: vec!["203.0.113.10:40000".into()],
@@ -4520,7 +4522,7 @@ mod tests {
             ep["relay_server_static_endpoints"],
             json!(["203.0.113.10:40000"])
         );
-        assert_eq!(ep["taildrop_directory"], "/var/tmp/taildrop");
+        assert_eq!(ep["taildrop_directory"], taildrop_str);
         assert_eq!(ep["ssh_server"]["enabled"], true);
         assert_eq!(ep["ssh_server"]["disable_pty"], true);
         assert_eq!(ep["ssh_server"]["disable_forwarding"], true);

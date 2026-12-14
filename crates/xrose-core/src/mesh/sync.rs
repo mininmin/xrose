@@ -28,6 +28,8 @@ pub struct Hello {
     pub subnets: Vec<String>,
     #[serde(default)]
     pub open_share: bool,
+    #[serde(default)]
+    pub tailremote_port: Option<u16>,
 }
 
 impl Hello {
@@ -37,6 +39,7 @@ impl Hello {
             os: std::env::consts::OS.into(),
             subnets,
             open_share: false,
+            tailremote_port: None,
         }
     }
     fn validate(&self) -> Result<()> {
@@ -52,6 +55,7 @@ impl Hello {
                 .subnets
                 .iter()
                 .any(|s| super::coexist::safe_network(s).is_err())
+            || self.tailremote_port.is_some_and(|port| port < 1024)
         {
             return Err(Error::config("对端返回的发现信息无效"));
         }
@@ -420,5 +424,14 @@ mod tests {
             }
         };
         tokio::join!(server, client);
+    }
+
+    #[test]
+    fn hello_rejects_privileged_tailremote_port() {
+        let mut h = Hello::local(vec![]);
+        h.tailremote_port = Some(7443);
+        assert!(h.validate().is_ok());
+        h.tailremote_port = Some(80);
+        assert!(h.validate().is_err());
     }
 }

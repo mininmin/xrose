@@ -744,6 +744,101 @@ pub struct MeshPeer {
     pub can_receive_files: bool,
 }
 
+impl MeshPeer {
+    pub fn ssh_host(&self, provider: MeshProvider, dns_suffix: Option<&str>) -> Option<String> {
+        if provider == MeshProvider::Tailscale
+            && dns_suffix.is_some()
+            && is_valid_host_token(&self.name)
+        {
+            return Some(self.name.clone());
+        }
+        self.dial_address(provider)
+            .map(|ip| ip.to_string())
+            .or_else(|| is_valid_host_token(&self.name).then(|| self.name.clone()))
+    }
+
+    pub fn remote_desktop_host(
+        &self,
+        provider: MeshProvider,
+        dns_suffix: Option<&str>,
+    ) -> Option<String> {
+        let host = self.ssh_host(provider, dns_suffix)?;
+        if let Ok(ip) = host.parse::<std::net::IpAddr>()
+            && ip.is_ipv6()
+        {
+            return Some(format!("[{ip}]"));
+        }
+        Some(host)
+    }
+}
+
+fn is_valid_host_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.len() <= 253
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshPeerPrefs {
+    pub ssh_user: String,
+    pub ssh_port: u16,
+    pub tailremote_url: String,
+}
+
+pub fn peer_pref_key(profile_id: &str, peer_id: &str) -> String {
+    format!("{profile_id}:{peer_id}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaildropInboxFile {
+    pub name: String,
+    pub size: u64,
+    pub sender_name: String,
+    pub modified_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaildropReceivingItem {
+    pub name: String,
+    pub size: Option<u64>,
+    pub received_bytes: u64,
+    pub sender_id: String,
+    pub sender_name: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaildropSendPhase {
+    #[default]
+    Sending,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaildropSendStatus {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub file_names: Vec<String>,
+    pub current_file_index: u32,
+    pub current_file_name: String,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub phase: TaildropSendPhase,
+    pub error: Option<String>,
+    pub updated_at: i64,
+}
+
 pub fn format_nat_type(code: &str, zh: bool) -> &'static str {
     match code {
         "open_internet" => {
@@ -898,6 +993,14 @@ pub struct MeshRuntimeView {
     pub taildrop_receiving: u32,
     #[serde(default)]
     pub taildrop_unread: u32,
+    #[serde(default)]
+    pub taildrop_dir: Option<String>,
+    #[serde(default)]
+    pub taildrop_files: Vec<TaildropInboxFile>,
+    #[serde(default)]
+    pub taildrop_receiving_files: Vec<TaildropReceivingItem>,
+    #[serde(default)]
+    pub taildrop_sends: Vec<TaildropSendStatus>,
     /// Ephemeral UI-only login action, never written to the database or log.
     pub login_url: Option<String>,
     pub error: Option<String>,

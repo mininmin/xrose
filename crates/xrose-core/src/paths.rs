@@ -123,6 +123,9 @@ impl AppPaths {
     pub fn backup_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }
+    pub fn tailremote_dir(&self) -> PathBuf {
+        self.data_dir.join("optional-binaries").join("tailremote")
+    }
 
     /// True when this profile lives inside a `XroseData` directory activated by
     /// a sibling `xrose.portable` marker file.

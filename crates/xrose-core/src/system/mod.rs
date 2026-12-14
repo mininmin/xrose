@@ -9,6 +9,7 @@ pub(crate) mod port_owner;
 pub mod privilege;
 pub mod proxy;
 pub mod single_instance;
+pub mod terminal;
 pub mod tun;
 pub mod tun_process;
 pub mod window_effects;

@@ -17,22 +17,38 @@ fn verified(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) fn is_installed(paths: &crate::paths::AppPaths) -> bool {
+    verified(&archive_path(paths)).is_ok()
+}
+
 pub async fn install(
     paths: &crate::paths::AppPaths,
     network: &crate::updates::UpdateNetwork,
+) -> Result<PathBuf> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    install_with_progress(paths, network, &cancel, |_, _, _| {}).await
+}
+
+pub(crate) async fn install_with_progress(
+    paths: &crate::paths::AppPaths,
+    network: &crate::updates::UpdateNetwork,
+    cancel: &tokio_util::sync::CancellationToken,
+    on_progress: impl FnMut(u64, Option<u64>, Option<u64>),
 ) -> Result<PathBuf> {
     let target = archive_path(paths);
     if verified(&target).is_ok() {
         return Ok(target);
     }
-    let bytes = network
-        .client(std::time::Duration::from_secs(120))?
-        .get("https://www.wintun.net/builds/wintun-0.14.1.zip")
-        .send()
-        .await?
+    let response = {
+        let client = network.client(std::time::Duration::from_secs(120))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::binary("下载已取消")),
+            resp = client.get("https://www.wintun.net/builds/wintun-0.14.1.zip").send() => resp?,
+        }
         .error_for_status()?
-        .bytes()
-        .await?;
+    };
+    let bytes = crate::updates::download_bytes_with_progress(response, cancel, on_progress).await?;
     if hex::encode(Sha256::digest(&bytes)) != HASH {
         return Err(Error::binary("Wintun 下载未通过 SHA-256 校验"));
     }

@@ -62,6 +62,7 @@ pub fn main() -> Result<()> {
             return Ok::<(), Error>(());
         };
         let mut backend = started?;
+        let backend_notify = backend.notify_handle();
         let mut interval=tokio::time::interval(std::time::Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dns_suffix=None;
@@ -69,6 +70,7 @@ pub fn main() -> Result<()> {
         let mut probe=None;
         let mut current_profile = boot.profile.clone();
         let baselines = BaselineReader::new(boot.baseline.proxy_tun_addresses.clone());
+        let mut last_notify_publish = std::time::Instant::now() - std::time::Duration::from_secs(1);
         loop {tokio::select!{
             command=receiver.recv()=> match command {
                 Some(WorkerCommand::Stop)|None=>break,
@@ -87,6 +89,39 @@ pub fn main() -> Result<()> {
                     };
                     probe=Some(match result {Ok(latency_ms)=>super::MeshProbe{ip,success:true,latency_ms,detail:"设备可达".into()},Err(error)=>super::MeshProbe{ip,success:false,latency_ms:None,detail:error.to_string()}});
                     final_state.probe=probe.clone();publish(&final_state);
+                }
+                Some(WorkerCommand::SendTaildrop { transfer_id, peer_id, files }) => {
+                    let _ = backend.send_taildrop(transfer_id, peer_id, files).await;
+                    if let Ok(mut state) = backend.snapshot().await {
+                        state.probe = probe.clone();
+                        state.forward_update = final_state.forward_update.clone();
+                        state.routes = final_state.routes.clone();
+                        if state.error.is_none() { state.error = dns_warning.clone(); }
+                        final_state = state;
+                        publish(&final_state);
+                    }
+                }
+                Some(WorkerCommand::CancelTaildropSend { transfer_id }) => {
+                    backend.cancel_taildrop_send(&transfer_id);
+                }
+                Some(WorkerCommand::CancelTaildropReceive { sender_id, file_name }) => {
+                    let _ = backend.cancel_taildrop_receive(sender_id, file_name).await;
+                }
+                Some(WorkerCommand::MarkTaildropRead) => {
+                    let _ = backend.mark_taildrop_read().await;
+                }
+            },
+            _ = backend_notify.notified(), if !stopping.is_cancelled() => {
+                if last_notify_publish.elapsed() >= std::time::Duration::from_millis(200)
+                    && let Ok(mut state) = backend.snapshot().await
+                {
+                    state.probe = probe.clone();
+                    state.forward_update = final_state.forward_update.clone();
+                    state.routes = final_state.routes.clone();
+                    if state.error.is_none() { state.error = dns_warning.clone(); }
+                    final_state = state;
+                    publish(&final_state);
+                    last_notify_publish = std::time::Instant::now();
                 }
             },
             _ = interval.tick(), if !stopping.is_cancelled() => {
@@ -190,7 +225,14 @@ fn read_commands(
 ) {
     loop {
         let mut line = String::new();
-        if input.by_ref().take(32769).read_line(&mut line).unwrap_or(0) == 0 || line.len() > 32768 {
+        if input
+            .by_ref()
+            .take(131_073)
+            .read_line(&mut line)
+            .unwrap_or(0)
+            == 0
+            || line.len() > 131_072
+        {
             break;
         }
         match serde_json::from_str(&line) {
@@ -237,9 +279,16 @@ impl Backend {
                         .ok_or_else(|| Error::binary("缺少组网组件"))?,
                     (b.sync_port, &b.sync_password.0),
                     b.exit_bridge.as_ref(),
+                    b.taildrop_directory.as_deref(),
                 )
                 .await?,
             )),
+        }
+    }
+    fn notify_handle(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        match self {
+            Self::EasyTier(_) => std::sync::Arc::new(tokio::sync::Notify::new()),
+            Self::Tailscale(t) => t.notify_handle(),
         }
     }
     async fn update_forwards(
@@ -319,6 +368,34 @@ impl Backend {
                 }
             }
             Self::Tailscale(t) => t.probe(ip).await,
+        }
+    }
+    async fn send_taildrop(
+        &self,
+        transfer_id: String,
+        peer_id: String,
+        files: Vec<std::path::PathBuf>,
+    ) -> Result<()> {
+        match self {
+            Self::EasyTier(_) => Err(Error::other("EasyTier 暂不支持 Taildrop 文件传输")),
+            Self::Tailscale(t) => t.send_taildrop(transfer_id, peer_id, files).await,
+        }
+    }
+    fn cancel_taildrop_send(&self, transfer_id: &str) {
+        if let Self::Tailscale(t) = self {
+            t.cancel_taildrop_send(transfer_id);
+        }
+    }
+    async fn cancel_taildrop_receive(&self, sender_id: String, file_name: String) -> Result<()> {
+        match self {
+            Self::EasyTier(_) => Ok(()),
+            Self::Tailscale(t) => t.cancel_taildrop_receive(sender_id, file_name).await,
+        }
+    }
+    async fn mark_taildrop_read(&self) -> Result<()> {
+        match self {
+            Self::EasyTier(_) => Ok(()),
+            Self::Tailscale(t) => t.mark_taildrop_read().await,
         }
     }
 }

@@ -14,12 +14,14 @@ mod mesh_mode;
 mod mesh_mode_tests;
 mod mesh_reconnect;
 pub mod mesh_sync;
+mod mesh_tools;
 mod network_diagnostics;
 mod node_switch;
 mod outbound_groups;
 mod reload;
 mod routing_transfer;
 mod system_proxy;
+mod tasks;
 mod traffic_statistics;
 mod tray;
 pub use tray::{TrayIndicator, TrayStatus};
@@ -463,6 +465,10 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub mesh: crate::mesh::MeshSnapshot,
     #[serde(default)]
+    pub mesh_peer_prefs: BTreeMap<String, crate::mesh::MeshPeerPrefs>,
+    #[serde(default)]
+    pub tailremote: crate::tailremote::TailRemoteStatus,
+    #[serde(default)]
     pub mesh_reconnecting: BTreeSet<String>,
     #[serde(default)]
     pub mesh_connection_errors: BTreeMap<String, String>,
@@ -496,6 +502,8 @@ pub struct UiSnapshot {
     pub local_binaries: BTreeMap<String, crate::core::binary::LocalBinaryStatus>,
     pub toasts: Vec<Toast>,
     pub busy: Vec<String>,
+    #[serde(default)]
+    pub tasks: Vec<crate::tasks::BackgroundTask>,
     pub platform: PlatformInfo,
     pub doctor: Vec<DoctorCheck>,
     #[serde(skip)]
@@ -739,6 +747,10 @@ struct Inner {
     notification_sender: RwLock<Option<std::sync::mpsc::Sender<NotificationEvent>>>,
     install_lock: tokio::sync::Mutex<()>,
     helper_lock: tokio::sync::Mutex<()>,
+    tasks: Arc<crate::tasks::TaskManager>,
+    taildrop_tracker: Mutex<tasks::TaildropTracker>,
+    mesh_peer_prefs: RwLock<BTreeMap<String, crate::mesh::MeshPeerPrefs>>,
+    tailremote: RwLock<crate::tailremote::TailRemoteStatus>,
     mcp: Arc<crate::mcp::McpEngine>,
 }
 
@@ -803,6 +815,12 @@ impl AppService {
             .map_err(|e| Error::other(format!("无法创建异步运行时：{e}")))?;
 
         let mesh = crate::mesh::controller::MeshController::new(paths.clone(), store.clone())?;
+        let mesh_peer_prefs = store.mesh_peer_prefs().unwrap_or_default();
+        let initial_tailremote = crate::tailremote::TailRemoteStatus {
+            host_supported: crate::tailremote::host_supported(),
+            download_supported: crate::tailremote::release_asset().is_some(),
+            ..Default::default()
+        };
         let mut model = model;
         settings.sync_inbounds(&mut model);
         mesh.sync_outbounds(&mut model);
@@ -921,6 +939,10 @@ impl AppService {
             notification_sender: RwLock::new(None),
             install_lock: tokio::sync::Mutex::new(()),
             helper_lock: tokio::sync::Mutex::new(()),
+            tasks: crate::tasks::TaskManager::new(),
+            taildrop_tracker: Default::default(),
+            mesh_peer_prefs: RwLock::new(mesh_peer_prefs),
+            tailremote: RwLock::new(initial_tailremote),
             mcp,
         });
         let service = Self {
@@ -937,6 +959,7 @@ impl AppService {
         }
         service.start_mesh_discovery();
         service.refresh_local_binaries();
+        service.refresh_tailremote();
         service.start_monitor();
         service.start_reload_worker();
         service.start_node_switch_scheduler();
@@ -1227,6 +1250,8 @@ impl AppService {
             mesh_reconnecting: self.inner.mesh_reconnect.lock().pending(&mesh),
             mesh_connection_errors: self.inner.mesh_connection_errors.read().clone(),
             mesh,
+            mesh_peer_prefs: self.peer_prefs_snapshot(),
+            tailremote: self.inner.tailremote.read().clone(),
             app_version: APP_VERSION.into(),
             settings,
             model,
@@ -1255,6 +1280,7 @@ impl AppService {
             local_binaries: self.inner.local_binaries.read().clone(),
             toasts: self.active_toasts(),
             busy: self.inner.busy.read().iter().cloned().collect(),
+            tasks: self.inner.tasks.snapshot(),
             platform: PlatformInfo {
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
@@ -4285,7 +4311,8 @@ impl AppService {
             let compiled = crate::adapters::adapter_for(settings.core)
                 .compile(model, settings, &ctx)
                 .map_err(|e| e.to_string())?;
-            return updates::ensure_xray_geo(&compiled.json, dir, &self.resource_network())
+            return self
+                .ensure_xray_geo_task(&compiled.json, dir)
                 .await
                 .map_err(|e| e.to_string());
         }
@@ -4371,17 +4398,43 @@ impl AppService {
                 Some(url) => updates::download_checksum(&url, &network).await?,
                 None => None,
             };
-            self.inner
+            let handle = self.inner.tasks.start(
+                crate::tasks::TaskKind::CoreDownload,
+                format!(
+                    "下载 {} {}",
+                    settings.core.display_name(),
+                    candidate.version
+                ),
+                "正在下载并校验…",
+                true,
+            );
+            let cancel = handle.token().clone();
+            let result = self
+                .inner
                 .core
                 .binaries()
-                .install_from_url(
+                .install_from_url_with_progress(
                     settings.core,
                     &candidate.version,
                     &candidate.asset.url,
                     checksum,
                     &network,
+                    &cancel,
+                    |done, total, speed| {
+                        handle.set_progress(done, total, speed);
+                    },
                 )
-                .await
+                .await;
+            match &result {
+                Ok(record) => handle.complete(
+                    format!("已安装 {}", record.version),
+                    Some(crate::tasks::TaskAction::OpenDir {
+                        path: self.inner.paths.cores_dir().display().to_string(),
+                    }),
+                ),
+                Err(err) => handle.fail(err.to_string()),
+            }
+            result
         }
         .await;
         self.set_busy("install", false);
@@ -6160,18 +6213,38 @@ impl AppService {
                 LogLevel::Info,
                 format!("正在下载 {} {}…", core.display_name(), candidate.version),
             );
+            let handle = service.inner.tasks.start(
+                crate::tasks::TaskKind::CoreDownload,
+                format!("下载 {} {}", core.display_name(), candidate.version),
+                "正在下载并校验…",
+                true,
+            );
+            let cancel = handle.token().clone();
             let result = service
                 .inner
                 .core
                 .binaries()
-                .install_from_url(
+                .install_from_url_with_progress(
                     core,
                     &candidate.version,
                     &candidate.asset.url,
                     checksum,
                     &network,
+                    &cancel,
+                    |done, total, speed| {
+                        handle.set_progress(done, total, speed);
+                    },
                 )
                 .await;
+            match &result {
+                Ok(record) => handle.complete(
+                    format!("已安装 {}", record.version),
+                    Some(crate::tasks::TaskAction::OpenDir {
+                        path: service.inner.paths.cores_dir().display().to_string(),
+                    }),
+                ),
+                Err(err) => handle.fail(err.to_string()),
+            }
             match result {
                 Ok(record) => {
                     let mut settings = service.inner.settings.read().clone();
@@ -6197,18 +6270,7 @@ impl AppService {
 
     // Callers serialize manual and startup downloads so cache files and row results stay in order.
     async fn download_rule_sets(&self, sets: &[crate::model::RuleSet]) -> Vec<RuleSetUpdate> {
-        updates::sync_rule_sets_reporting(
-            sets,
-            &self.inner.paths.rule_sets_dir(),
-            &self.resource_network(),
-            |result| {
-                self.inner
-                    .rule_set_updates
-                    .write()
-                    .insert(result.tag.clone(), result.clone());
-            },
-        )
-        .await
+        self.download_rule_sets_task(sets).await
     }
 
     /// Changes future downloads without interrupting the running core or removing cached files.
@@ -6328,6 +6390,18 @@ impl AppService {
             rules.subscription(sub);
         }
         self.inner.mesh.add_log_redactions(&mut rules);
+        {
+            let tr = self.inner.tailremote.read();
+            if let Some(url) = &tr.url {
+                rules.url_with_token(url);
+            }
+            if let Some(url) = &tr.direct_url {
+                rules.url_with_token(url);
+            }
+        }
+        for prefs in self.inner.mesh_peer_prefs.read().values() {
+            rules.url_with_token(&prefs.tailremote_url);
+        }
         rules.secret(&self.inner.settings.read().lan_account.password);
         let paths = &self.inner.paths;
         rules.path(&paths.data_dir, "$XROSE_HOME");
@@ -6895,12 +6969,10 @@ impl AppService {
                                 LogLevel::Info,
                                 "正在下载 Tailscale 组网组件…",
                             );
-                            service
-                                .inner
-                                .mesh
-                                .install(&service.resource_network())
-                                .await?;
+                            service.install_tailscale_component_task().await?;
                         }
+                        #[cfg(windows)]
+                        service.ensure_windows_driver_task().await?;
                         let provider = profile.provider;
                         let reconnect = profile.auto_reconnect;
                         service.connect_mesh_worker(profile).await?;
@@ -6955,13 +7027,7 @@ impl AppService {
                             .probe(provider.unwrap(), value.clone())
                             .await?
                     }
-                    "install" => {
-                        service
-                            .inner
-                            .mesh
-                            .install(&service.resource_network())
-                            .await?
-                    }
+                    "install" => service.install_tailscale_component_task().await?,
                     _ => unreachable!(),
                 }
                 service.reconcile_mesh().await
@@ -7039,6 +7105,7 @@ impl AppService {
 
     async fn reconcile_mesh(&self) -> Result<()> {
         let states = self.inner.mesh.snapshot().networks;
+        self.reconcile_taildrop_tasks(&states);
         let plan = match crate::mesh::coexist::plan(&states, &[]) {
             Ok(plan) => plan,
             Err(error) => {
@@ -7105,12 +7172,22 @@ impl AppService {
             let mut last_phase = crate::core::ProcessPhase::Stopped;
             let mut last_pid = None;
             let mut last_reconcile_error: Option<String> = None;
+            let mut next_interval_ms = 1200u64;
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(next_interval_ms)).await;
                 let Some(inner) = weak.upgrade() else { break };
                 if inner.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
+                let taildrop_active = inner.tasks.snapshot().iter().any(|t| {
+                    t.is_active()
+                        && matches!(
+                            t.kind,
+                            crate::tasks::TaskKind::TaildropSend
+                                | crate::tasks::TaskKind::TaildropReceive
+                        )
+                });
+                next_interval_ms = if taildrop_active { 600 } else { 1200 };
                 let service = AppService {
                     inner: inner.clone(),
                 };
@@ -7154,7 +7231,7 @@ impl AppService {
                         }
                     }
                 }
-                if tick.is_multiple_of(2)
+                if (taildrop_active || tick.is_multiple_of(2))
                     && !service.is_busy("core")
                     && !inner.shutting_down.load(Ordering::Acquire)
                 {

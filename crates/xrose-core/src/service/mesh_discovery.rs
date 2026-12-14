@@ -127,7 +127,13 @@ fn listen(listener: TcpListener, ip: IpAddr, weak: Weak<Inner>) -> JoinHandle<()
             let Some(p) = mesh.profiles.iter().find(|p| p.id == profile) else {
                 continue;
             };
-            let hello = Hello::local(p.advertised_subnets.clone());
+            let mut hello = Hello::local(p.advertised_subnets.clone());
+            {
+                let tr = inner.tailremote.read();
+                if tr.running {
+                    hello.tailremote_port = tr.port.or(Some(crate::tailremote::DEFAULT_PORT));
+                }
+            }
             let relay_password = ip.is_loopback().then(|| inner.mesh.sync_password.clone());
             let weak = weak.clone();
             tokio::spawn(async move {
