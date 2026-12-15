@@ -1650,7 +1650,7 @@ impl Backend {
         total_bytes: u64,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use tokio::io::AsyncReadExt;
 
         const CHUNK_SIZE: usize = 16 * 1024 - 64;
@@ -1667,7 +1667,7 @@ impl Backend {
 
         let acked = Arc::new(AtomicU64::new(0));
         let ack_notify = Arc::new(tokio::sync::Notify::new());
-        let reader_done = Arc::new(AtomicBool::new(false));
+        let writer_stop = tokio_util::sync::CancellationToken::new();
 
         // Spawn the request-body writer before awaiting `send_taildrop_files(rx)`:
         // sing-box's SendTaildropFiles handler reads `Start` and file chunks
@@ -1678,12 +1678,13 @@ impl Backend {
             let transfer_id = transfer_id.clone();
             let acked = acked.clone();
             let ack_notify = ack_notify.clone();
-            let reader_done = reader_done.clone();
+            let writer_stop = writer_stop.clone();
             let cancel = cancel.clone();
             async move {
                 let start_sent = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                    _ = writer_stop.cancelled() => return Ok(()),
                     res = tx.send(TaildropSendClientMessage {
                         message: Some(TaildropSendClientBody::Start(TaildropSendStart {
                             endpoint_tag: "mesh-ts".into(),
@@ -1700,7 +1701,7 @@ impl Backend {
                 let mut buf = vec![0u8; CHUNK_SIZE];
 
                 for (idx, (path, name, _size)) in items.iter().enumerate() {
-                    if reader_done.load(Ordering::Acquire) {
+                    if writer_stop.is_cancelled() {
                         break;
                     }
                     {
@@ -1724,22 +1725,24 @@ impl Backend {
                         while pushed_bytes.saturating_sub(acked.load(Ordering::Acquire))
                             >= MAX_IN_FLIGHT
                         {
-                            if reader_done.load(Ordering::Acquire) {
+                            if writer_stop.is_cancelled() {
                                 return Ok(());
                             }
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                                _ = writer_stop.cancelled() => return Ok(()),
                                 _ = ack_notify.notified() => {}
                                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                             }
                         }
-                        if reader_done.load(Ordering::Acquire) {
+                        if writer_stop.is_cancelled() {
                             return Ok(());
                         }
                         let n = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                            _ = writer_stop.cancelled() => return Ok(()),
                             res = file.read(&mut buf) => res
                                 .map_err(|err| Error::other(format!("读取文件 {name} 失败：{err}")))?,
                         };
@@ -1755,6 +1758,7 @@ impl Backend {
                         let sent = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                            _ = writer_stop.cancelled() => return Ok(()),
                             res = tx.send(msg) => res,
                         };
                         if sent.is_err() {
@@ -1764,6 +1768,7 @@ impl Backend {
                     let done_sent = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                        _ = writer_stop.cancelled() => return Ok(()),
                         res = tx.send(TaildropSendClientMessage {
                             message: Some(TaildropSendClientBody::FileDone(TaildropFileDone {})),
                         }) => res,
@@ -1828,7 +1833,7 @@ impl Backend {
             Err(err) => Err(err),
         };
 
-        reader_done.store(true, Ordering::Release);
+        writer_stop.cancel();
         ack_notify.notify_waiters();
         let writer_res = writer_handle
             .await
@@ -2355,6 +2360,155 @@ mod tests {
         assert_eq!(
             state.lock().taildrop_sends[0].sent_bytes,
             payload.len() as u64
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn taildrop_send_unblocks_writer_when_server_errors_mid_large_stream() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context as TaskContext, Poll};
+        use tonic::codegen::{Service, http};
+        use tonic::server::{Grpc, NamedService, StreamingService};
+
+        #[derive(Clone)]
+        struct ErrorAfterStartSvc;
+
+        impl StreamingService<TaildropSendClientMessage> for ErrorAfterStartSvc {
+            type Response = TaildropSendServerMessage;
+            type ResponseStream = futures_util::stream::Iter<
+                std::vec::IntoIter<std::result::Result<TaildropSendServerMessage, tonic::Status>>,
+            >;
+            type Future = Pin<
+                Box<
+                    dyn Future<
+                            Output = std::result::Result<
+                                tonic::Response<Self::ResponseStream>,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<TaildropSendClientMessage>>,
+            ) -> Self::Future {
+                Box::pin(async move {
+                    let mut stream = req.into_inner();
+                    let first = stream.message().await?.unwrap();
+                    assert!(matches!(
+                        first.message,
+                        Some(TaildropSendClientBody::Start(_))
+                    ));
+                    Err(tonic::Status::unavailable("peer unreachable"))
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct ErrorStartedService;
+
+        impl NamedService for ErrorStartedService {
+            const NAME: &'static str = "daemon.StartedService";
+        }
+
+        impl Service<http::Request<tonic::body::Body>> for ErrorStartedService {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = Pin<
+                Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<std::result::Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+                let svc = ErrorAfterStartSvc;
+                Box::pin(async move {
+                    let mut grpc = Grpc::new(ProstCodec::<
+                        TaildropSendServerMessage,
+                        TaildropSendClientMessage,
+                    >::default());
+                    Ok(grpc.streaming(svc, req).await)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            tonic::transport::Server::builder()
+                .add_service(ErrorStartedService)
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("large-payload.bin");
+        let payload = vec![0xCDu8; 1024 * 1024];
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = Client {
+            channel,
+            secret: "fixture-secret".into(),
+        };
+        let state = Arc::new(Mutex::new(MeshRuntimeView {
+            taildrop_sends: vec![crate::mesh::TaildropSendStatus {
+                transfer_id: "tx-err".into(),
+                peer_id: "peer-1".into(),
+                peer_name: "peer-one".into(),
+                file_names: vec!["large-payload.bin".into()],
+                current_file_index: 0,
+                current_file_name: "large-payload.bin".into(),
+                sent_bytes: 0,
+                total_bytes: payload.len() as u64,
+                phase: crate::mesh::TaildropSendPhase::Sending,
+                error: None,
+                updated_at: 0,
+            }],
+            ..Default::default()
+        }));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            Backend::run_taildrop_send(
+                client,
+                state,
+                notify,
+                "tx-err".into(),
+                "peer-1".into(),
+                vec![(file_path, "large-payload.bin".into(), payload.len() as u64)],
+                vec![payload.len() as u64],
+                payload.len() as u64,
+                cancel,
+            ),
+        )
+        .await
+        .expect("Taildrop send must unblock writer on server error")
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("peer unreachable"),
+            "unexpected error: {err}"
         );
 
         let _ = shutdown_tx.send(());

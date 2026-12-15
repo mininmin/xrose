@@ -601,7 +601,8 @@ pub fn invalidate_status() {
 }
 
 /// Revision number bumped when helper behavior changes without a wire protocol bump.
-pub const HELPER_REVISION: u32 = 4;
+pub const HELPER_REVISION: u32 = 5;
+const HELPER_FINGERPRINT: &str = env!("XROSE_HELPER_FINGERPRINT");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHelperSignature {
@@ -613,7 +614,7 @@ struct ParsedHelperSignature {
 // identify the running executable without a second IPC round trip.
 fn helper_signature() -> String {
     format!(
-        "pong:{}:{}:{}:{HELPER_REVISION}",
+        "pong:{}:{}:{}:{HELPER_REVISION}-{HELPER_FINGERPRINT}",
         env!("CARGO_PKG_VERSION"),
         super::tun_process::VERSION,
         crate::mesh::PROTOCOL_VERSION
@@ -1294,8 +1295,19 @@ mod platform {
             }
             let bytes = std::fs::read(&source)
                 .map_err(|_| Error::other("无法读取助手安装文件，请重新安装 Xrose"))?;
-            crate::util::atomic_write(&exe, &bytes)
-                .map_err(|_| Error::other("无法更新助手程序，请停止提权助手后重新安装"))?;
+            let mut replaced = false;
+            for attempt in 0..20 {
+                if crate::util::atomic_write(&exe, &bytes).is_ok() {
+                    replaced = true;
+                    break;
+                }
+                if attempt + 1 < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+            if !replaced {
+                return Err(Error::other("无法更新助手程序，请停止提权助手后重新安装"));
+            }
         }
         // Only the installed helper receives a High label. A Medium-labelled
         // development tree must not cap the task or its worker processes.
@@ -2277,12 +2289,37 @@ mod tests {
             crate::mesh::PROTOCOL_VERSION
         );
         let wrong_mesh = format!(
-            "pong:{}:{}:{}:{HELPER_REVISION}",
+            "pong:{}:{}:{}:{HELPER_REVISION}-{HELPER_FINGERPRINT}",
             env!("CARGO_PKG_VERSION"),
             crate::system::tun_process::VERSION,
             crate::mesh::PROTOCOL_VERSION + 1
         );
-        for old in ["pong", "pong:0.0.0:0", &legacy_three_part, &wrong_mesh] {
+        let without_fingerprint = format!(
+            "pong:{}:{}:{}:{HELPER_REVISION}",
+            env!("CARGO_PKG_VERSION"),
+            crate::system::tun_process::VERSION,
+            crate::mesh::PROTOCOL_VERSION
+        );
+        let flipped_char = if HELPER_FINGERPRINT.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        let mismatched_fingerprint = format!(
+            "pong:{}:{}:{}:{HELPER_REVISION}-{flipped_char}{}",
+            env!("CARGO_PKG_VERSION"),
+            crate::system::tun_process::VERSION,
+            crate::mesh::PROTOCOL_VERSION,
+            &HELPER_FINGERPRINT[1..]
+        );
+        for old in [
+            "pong",
+            "pong:0.0.0:0",
+            &legacy_three_part,
+            &wrong_mesh,
+            &without_fingerprint,
+            &mismatched_fingerprint,
+        ] {
             assert_eq!(ping_is_current(&HelperResponse::ok(old)), Some(false));
         }
         assert_eq!(ping_is_current(&HelperResponse::error("unavailable")), None);
@@ -2298,6 +2335,13 @@ mod tests {
             Some(ParsedHelperSignature {
                 tun_protocol: None,
                 mesh_protocol: Some(11),
+            })
+        );
+        assert_eq!(
+            parse_helper_signature("pong:0.5.1:1:3:4"),
+            Some(ParsedHelperSignature {
+                tun_protocol: Some(1),
+                mesh_protocol: Some(3),
             })
         );
     }
