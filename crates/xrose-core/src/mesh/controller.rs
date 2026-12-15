@@ -718,6 +718,16 @@ impl MeshController {
         }
         self.networks.write().clear();
     }
+
+    /// Stops active mesh workers before a helper update/restart without closing
+    /// the controller or marking networks as user-stopped, so auto-reconnect
+    /// can restore them once the helper is back.
+    pub(crate) async fn stop_all_for_helper_change(&self) {
+        if !self.networks.read().is_empty() {
+            let _ = self.send(MeshCommand::StopAll).await;
+            self.networks.write().clear();
+        }
+    }
 }
 
 pub(crate) fn outbound_node(profile: &MeshProfile) -> crate::model::Node {

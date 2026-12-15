@@ -5750,14 +5750,45 @@ impl AppService {
         if !self.inner.settings.read().hot_reload {
             return;
         }
-        let service = self.clone();
-        let status = tokio::task::spawn_blocking(move || {
-            service.update_outdated_helper(privilege::status())
-        })
-        .await;
-        if let Ok(status) = status {
-            *self.inner.helper.write() = status;
+        let Ok(current) = tokio::task::spawn_blocking(privilege::status).await else {
+            return;
+        };
+        if !self.claim_helper_update(&current) {
+            return;
         }
+        let stopped_core = self.prepare_helper_disruption(true).await;
+        self.toast(ToastLevel::Info, "正在更新提权助手，请完成系统授权");
+        let outcome = tokio::task::spawn_blocking(privilege::update).await;
+        let status = tokio::task::spawn_blocking(|| {
+            privilege::invalidate_status();
+            privilege::status()
+        })
+        .await
+        .unwrap_or(current);
+        *self.inner.helper.write() = status.clone();
+        self.set_busy("helper", false);
+        self.inner.reload_wake.send_replace(());
+        let action_ok = match outcome {
+            Ok(Ok(message)) => {
+                self.toast(ToastLevel::Success, message);
+                true
+            }
+            Ok(Err(err)) => {
+                self.notify(
+                    ToastLevel::Error,
+                    format!("提权助手自动更新失败，可在设置中重试：{err}"),
+                );
+                false
+            }
+            Err(err) => {
+                self.notify(
+                    ToastLevel::Error,
+                    format!("提权助手自动更新任务异常：{err}"),
+                );
+                false
+            }
+        };
+        self.finish_helper_disruption(stopped_core, true, action_ok, &status);
     }
 
     fn claim_helper_update(&self, status: &HelperStatus) -> bool {
@@ -5802,35 +5833,88 @@ impl AppService {
         status
     }
 
+    async fn prepare_helper_disruption(&self, restore_after: bool) -> bool {
+        let stopped_core =
+            self.is_running() && self.runtime_uses_tun() && !privilege::is_elevated();
+        if stopped_core {
+            self.inner.reload.lock().due = None;
+            if !restore_after {
+                self.stop_managed_proxy();
+            }
+            let _ = self.inner.core.stop().await;
+            self.cleanup_tun_via_helper().await;
+            self.inner.traffic.lock().reset();
+            self.inner.connections.write().clear();
+            *self.inner.proxies.write() = Default::default();
+            self.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+            if !restore_after {
+                self.finish_core_stop();
+            }
+        }
+        {
+            let _mesh_op = self.inner.mesh.operation.lock().await;
+            self.inner.mesh.stop_all_for_helper_change().await;
+        }
+        stopped_core
+    }
+
+    fn finish_helper_disruption(
+        &self,
+        stopped_core: bool,
+        restore_after: bool,
+        action_ok: bool,
+        status: &HelperStatus,
+    ) {
+        let should_restart_core =
+            restore_after && stopped_core && status.running && (action_ok || !status.needs_update);
+        if should_restart_core {
+            self.start_core();
+        } else if stopped_core && restore_after {
+            self.stop_managed_proxy();
+            self.finish_core_stop();
+        }
+    }
+
     pub fn install_helper(&self) {
-        self.run_helper_action("安装提权助手", privilege::install);
+        self.run_helper_action("安装提权助手", false, false, privilege::install);
     }
 
     pub fn update_helper(&self) {
-        self.run_helper_action("更新提权助手", privilege::update);
+        self.run_helper_action("更新提权助手", true, true, privilege::update);
     }
 
     pub fn uninstall_helper(&self) {
-        self.run_helper_action("卸载提权助手", privilege::uninstall);
+        self.run_helper_action("卸载提权助手", true, false, privilege::uninstall);
     }
 
     pub fn restart_helper(&self) {
-        self.run_helper_action("重启提权助手", privilege::restart);
+        self.run_helper_action("重启提权助手", true, true, privilege::restart);
     }
 
     pub fn start_helper(&self) {
-        self.run_helper_action("启动提权助手", privilege::start);
+        self.run_helper_action("启动提权助手", false, false, privilege::start);
     }
 
     /// Runs install/uninstall/start in a blocking task: they may show an OS
     /// elevation prompt and must never block the render thread.
-    fn run_helper_action(&self, label: &'static str, action: fn() -> Result<String>) {
+    fn run_helper_action(
+        &self,
+        label: &'static str,
+        disrupts_helper: bool,
+        restore_after: bool,
+        action: fn() -> Result<String>,
+    ) {
         if !self.inner.busy.write().insert("helper".into()) {
             return;
         }
         let service = self.clone();
         self.spawn(async move {
             let _guard = service.inner.helper_lock.lock().await;
+            let stopped_core = if disrupts_helper {
+                service.prepare_helper_disruption(restore_after).await
+            } else {
+                false
+            };
             let result = tokio::task::spawn_blocking(move || {
                 let outcome = action();
                 privilege::invalidate_status();
@@ -5839,12 +5923,17 @@ impl AppService {
                 (outcome, privilege::status())
             })
             .await;
+            let mut action_ok = false;
+            let mut latest_status = None;
             match result {
                 Ok((Ok(message), status)) => {
+                    action_ok = true;
+                    latest_status = Some(status.clone());
                     *service.inner.helper.write() = status;
                     service.toast(ToastLevel::Success, format!("{label}完成：{message}"));
                 }
                 Ok((Err(err), status)) => {
+                    latest_status = Some(status.clone());
                     *service.inner.helper.write() = status;
                     service.notify(ToastLevel::Error, format!("{label}失败：{err}"));
                 }
@@ -5853,6 +5942,11 @@ impl AppService {
                 }
             }
             service.set_busy("helper", false);
+            service.inner.reload_wake.send_replace(());
+            if disrupts_helper {
+                let status = latest_status.unwrap_or_else(|| service.helper_status());
+                service.finish_helper_disruption(stopped_core, restore_after, action_ok, &status);
+            }
             if service.inner.network_report.read().is_some() {
                 service.refresh_network_report();
             } else {
@@ -7210,6 +7304,7 @@ impl AppService {
                         && !service.is_running()
                         && !service.is_busy("core")
                         && !service.is_busy("mesh")
+                        && !service.is_busy("helper")
                         && service.helper_status().running
                     {
                         service.start_core();
@@ -7218,7 +7313,10 @@ impl AppService {
                 // Probe the privilege helper off the UI thread. The status is
                 // cached inside `privilege::status`, so this is cheap unless
                 // the cache expired.
-                if tick.is_multiple_of(3) && !inner.shutting_down.load(Ordering::Acquire) {
+                if tick.is_multiple_of(3)
+                    && !service.is_busy("helper")
+                    && !inner.shutting_down.load(Ordering::Acquire)
+                {
                     if let Ok(status) = tokio::task::spawn_blocking(privilege::status).await {
                         let changed = {
                             let mut guard = inner.helper.write();
@@ -7233,6 +7331,7 @@ impl AppService {
                 }
                 if (taildrop_active || tick.is_multiple_of(2))
                     && !service.is_busy("core")
+                    && !service.is_busy("helper")
                     && !inner.shutting_down.load(Ordering::Acquire)
                 {
                     if let Ok(_guard) = inner.mesh.operation.try_lock() {

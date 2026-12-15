@@ -238,6 +238,22 @@ impl Session {
 }
 static SESSIONS: OnceLock<Mutex<BTreeMap<String, Session>>> = OnceLock::new();
 
+pub(crate) fn stop_all() {
+    let Some(sessions) = SESSIONS.get() else {
+        return;
+    };
+    let workers: Vec<Arc<Worker>> = {
+        let mut sessions = sessions.lock();
+        let mut workers = Vec::new();
+        for session in sessions.values_mut() {
+            workers.extend(session.take_workers());
+        }
+        sessions.clear();
+        workers
+    };
+    stop_workers(workers, WORKER_SHUTDOWN_GRACE);
+}
+
 pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
     if request.version != PROTOCOL_VERSION {
         return Err(Error::other("组网助手协议不兼容，请在设置中更新提权助手"));
@@ -906,5 +922,10 @@ mod tests {
         let decoded: crate::system::privilege::HelperRequest =
             serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn stop_all_is_safe_when_no_sessions_exist() {
+        stop_all();
     }
 }

@@ -34,7 +34,10 @@ impl AppService {
             loop {
                 let Some(inner) = weak.upgrade() else { break };
                 let service = AppService { inner };
-                let deadline = if service.is_running() && !service.is_busy("core") {
+                let deadline = if service.is_running()
+                    && !service.is_busy("core")
+                    && !service.is_busy("helper")
+                {
                     service.inner.reload.lock().due
                 } else {
                     None

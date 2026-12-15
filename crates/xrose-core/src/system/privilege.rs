@@ -36,6 +36,7 @@ pub const UNINSTALL_ARG: &str = "--uninstall-helper";
 pub const START_ARG: &str = "--start-helper";
 pub const STATUS_ARG: &str = "--helper-status";
 const ALLOW_UID_ARG: &str = "--allow-uid";
+const ERROR_FILE_ARG: &str = "--helper-error-file";
 
 #[cfg(target_os = "windows")]
 const TASK_NAME: &str = "XrosePrivilegeHelper";
@@ -354,6 +355,7 @@ where
         }
     }
     super::tun_process::stop_all();
+    crate::mesh::ipc::stop_all();
     #[cfg(unix)]
     if let Some(path) = &socket_path {
         let _ = std::fs::remove_file(path);
@@ -460,6 +462,7 @@ pub fn handle_request(request: HelperRequest) -> HelperResponse {
         HelperRequest::ClearTransparentRules => platform::clear_transparent_rules(),
         HelperRequest::Shutdown => {
             super::tun_process::stop_all();
+            crate::mesh::ipc::stop_all();
             HelperResponse::stop("提权助手已退出")
         }
     }
@@ -971,8 +974,66 @@ pub fn start() -> Result<String> {
 }
 
 pub fn request_shutdown() -> Result<()> {
-    call_with_timeout(&HelperRequest::Shutdown, Duration::from_secs(2))?;
+    call_with_timeout(&HelperRequest::Shutdown, Duration::from_secs(6))?;
     Ok(())
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn replace_file_with_retry<F>(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    attempts: usize,
+    delay: Duration,
+    mut rename_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+{
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|_| Error::other("无法创建助手程序目录"))?;
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xrose-helper");
+    let tmp = target.with_file_name(format!("{file_name}.{}.tmp", std::process::id()));
+    if let Err(err) = std::fs::copy(source, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::other(format!(
+            "无法写入助手临时文件（{err}），请停止提权助手后重新安装"
+        )));
+    }
+    std::fs::File::open(&tmp).and_then(|f| f.sync_all()).ok();
+
+    let total_attempts = attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..total_attempts {
+        match rename_fn(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < total_attempts {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(Error::other(format!(
+        "无法更新助手程序（{}），请停止提权助手后重新安装",
+        last_err.unwrap()
+    )))
+}
+
+#[cfg(windows)]
+fn replace_executable(source: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    replace_file_with_retry(
+        source,
+        target,
+        40,
+        Duration::from_millis(150),
+        |from, to| std::fs::rename(from, to),
+    )
 }
 
 fn wait_until_running(timeout: Duration) -> bool {
@@ -1027,29 +1088,39 @@ pub fn helper_main(args: &[String]) -> Result<bool> {
     if let Some(uid) = parse_allow_uid(args) {
         ALLOWED_UID.set(uid).ok();
     }
-    match flag {
-        HELPER_ARG => run_helper()?,
-        UPDATE_ARG => update_and_start()?,
-        INSTALL_ARG => {
-            let message = register_and_start(platform::register, platform::start)?;
-            invalidate_status();
-            println!("{message}");
+    let error_file = parse_error_file(args);
+    let result: Result<()> = (|| {
+        match flag {
+            HELPER_ARG => run_helper()?,
+            UPDATE_ARG => update_and_start()?,
+            INSTALL_ARG => {
+                let message = register_and_start(platform::register, platform::start)?;
+                invalidate_status();
+                println!("{message}");
+            }
+            UNINSTALL_ARG => {
+                let message = platform::uninstall()?;
+                invalidate_status();
+                println!("{message}");
+            }
+            START_ARG => {
+                let message = platform::start()?;
+                invalidate_status();
+                println!("{message}");
+            }
+            STATUS_ARG => {
+                let status = status();
+                println!("{}", serde_json::to_string_pretty(&status_json(&status))?);
+            }
+            _ => unreachable!(),
         }
-        UNINSTALL_ARG => {
-            let message = platform::uninstall()?;
-            invalidate_status();
-            println!("{message}");
+        Ok(())
+    })();
+    if let Err(err) = result {
+        if let Some(path) = error_file.as_deref() {
+            write_elevated_error(path, &err.to_string());
         }
-        START_ARG => {
-            let message = platform::start()?;
-            invalidate_status();
-            println!("{message}");
-        }
-        STATUS_ARG => {
-            let status = status();
-            println!("{}", serde_json::to_string_pretty(&status_json(&status))?);
-        }
-        _ => unreachable!(),
+        return Err(err);
     }
     Ok(true)
 }
@@ -1076,6 +1147,85 @@ fn parse_allow_uid(args: &[String]) -> Option<u32> {
         .position(|arg| arg == ALLOW_UID_ARG)
         .and_then(|index| args.get(index + 1))
         .and_then(|value| value.parse().ok())
+}
+
+fn parse_error_file(args: &[String]) -> Option<std::path::PathBuf> {
+    args.iter()
+        .position(|arg| arg == ERROR_FILE_ARG)
+        .and_then(|index| args.get(index + 1))
+        .map(std::path::PathBuf::from)
+}
+
+fn is_valid_error_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("xrose-helper-err-") else {
+        return false;
+    };
+    let Some(hex) = rest.strip_suffix(".txt") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn write_elevated_error(path: &std::path::Path, message: &str) {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if !is_valid_error_file_name(name) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.len() != 0 {
+        return;
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut end = trimmed.len().min(4096);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = &trimmed[..end];
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.write_all(bounded.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat_n('\\', backslashes));
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn join_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn run_helper() -> Result<()> {
@@ -1289,25 +1439,17 @@ mod platform {
         if source != exe {
             let _ = super::request_shutdown();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-            while super::helper_available() && std::time::Instant::now() < deadline {
-                super::invalidate_status();
+            while super::probe_helper(std::time::Duration::from_millis(300)).is_some()
+                && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let bytes = std::fs::read(&source)
-                .map_err(|_| Error::other("无法读取助手安装文件，请重新安装 Xrose"))?;
-            let mut replaced = false;
-            for attempt in 0..20 {
-                if crate::util::atomic_write(&exe, &bytes).is_ok() {
-                    replaced = true;
-                    break;
-                }
-                if attempt + 1 < 20 {
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                }
+            if super::probe_helper(std::time::Duration::from_millis(200)).is_some() {
+                let _ = command_ok("schtasks", &["/End", "/TN", TASK_NAME]);
+                std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            if !replaced {
-                return Err(Error::other("无法更新助手程序，请停止提权助手后重新安装"));
-            }
+            super::invalidate_status();
+            super::replace_executable(&source, &exe)?;
         }
         // Only the installed helper receives a High label. A Medium-labelled
         // development tree must not cap the task or its worker processes.
@@ -1476,6 +1618,35 @@ mod platform {
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+        struct TempFileGuard(Option<std::path::PathBuf>);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let sentinel_path = std::env::temp_dir().join(format!(
+            "xrose-helper-err-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sentinel = if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sentinel_path)
+            .is_ok()
+        {
+            TempFileGuard(Some(sentinel_path))
+        } else {
+            TempFileGuard(None)
+        };
+        let mut full_args = args.to_vec();
+        if let Some(path) = sentinel.0.as_ref() {
+            full_args.push(super::ERROR_FILE_ARG.into());
+            full_args.push(path.to_string_lossy().into_owned());
+        }
+
         let exe =
             std::env::current_exe().map_err(|e| Error::other(format!("定位当前程序失败：{e}")))?;
         let verb: Vec<u16> = "runas\0".encode_utf16().collect();
@@ -1485,7 +1656,7 @@ mod platform {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let params_text = args.join(" ");
+        let params_text = super::join_windows_args(&full_args);
         let params: Vec<u16> = params_text
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -1519,7 +1690,15 @@ mod platform {
             GetExitCodeProcess(handle, &mut code);
             CloseHandle(handle);
             if code != 0 {
-                return Err(Error::other(format!("提权操作失败（退出码 {code}）")));
+                let detail = sentinel
+                    .0
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                return Err(Error::other(
+                    detail.unwrap_or_else(|| format!("提权操作失败（退出码 {code}）")),
+                ));
             }
         }
         Ok(())
@@ -2548,6 +2727,113 @@ mod tests {
             stop_started.elapsed() < Duration::from_secs(1),
             "helper shutdown took {:?}",
             stop_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn replace_file_with_retry_retries_rename_and_cleans_temp_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.exe");
+        let target = dir.path().join("helper").join("xrose-helper.exe");
+        std::fs::write(&source, b"new-binary").unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"old-binary").unwrap();
+
+        let mut calls = 0usize;
+        replace_file_with_retry(&source, &target, 4, Duration::ZERO, |from, to| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            } else {
+                std::fs::rename(from, to)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary");
+        let leftover: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+
+        let err = replace_file_with_retry(&source, &target, 2, Duration::ZERO, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "still locked",
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("still locked"),
+            "unexpected error: {err}"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+    }
+
+    #[test]
+    fn elevated_error_file_validates_sentinel_and_truncates_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join(format!(
+            "xrose-helper-err-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&valid_path, b"").unwrap();
+
+        let args = vec![
+            UPDATE_ARG.into(),
+            ERROR_FILE_ARG.into(),
+            valid_path.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            parse_error_file(&args).as_deref(),
+            Some(valid_path.as_path())
+        );
+
+        let long_msg = "提权失败：".to_owned() + &"中".repeat(2000);
+        write_elevated_error(&valid_path, &long_msg);
+        let written = std::fs::read_to_string(&valid_path).unwrap();
+        assert!(written.len() <= 4096);
+        assert!(written.starts_with("提权失败："));
+
+        // Non-empty sentinel must not be overwritten.
+        write_elevated_error(&valid_path, "new-error");
+        assert_eq!(std::fs::read_to_string(&valid_path).unwrap(), written);
+
+        // Missing or wrongly named sentinel must be ignored.
+        let invalid_name = dir.path().join("other-error.txt");
+        std::fs::write(&invalid_name, b"").unwrap();
+        write_elevated_error(&invalid_name, "should-ignore");
+        assert_eq!(std::fs::read(&invalid_name).unwrap(), b"");
+
+        let missing = dir.path().join(format!(
+            "xrose-helper-err-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        write_elevated_error(&missing, "should-not-create");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn join_windows_args_quotes_spaces_and_backslashes() {
+        let args = vec![
+            "--update-helper".into(),
+            ERROR_FILE_ARG.into(),
+            r"C:\Temp Dir\xrose-helper-err-1234.txt".into(),
+            r#"value with "quote" and trailing\"#.into(),
+        ];
+        assert_eq!(
+            join_windows_args(&args),
+            r#"--update-helper --helper-error-file "C:\Temp Dir\xrose-helper-err-1234.txt" "value with \"quote\" and trailing\\""#
         );
     }
 }
