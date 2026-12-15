@@ -2086,28 +2086,33 @@ impl AppView {
                                     p.panel_alt
                                 },
                             ))
-                            .when(telemetry_text.is_some(), |d| {
-                                d.child(
-                                    Button::new(SharedString::from(format!("{detail_id}-toggle")))
-                                        .compact()
-                                        .custom(icon_button_style(p, false, cx))
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .icon(
-                                            Icon::new(IconName::ChevronRight)
-                                                .rotate(percentage(0.25 * chevron_progress)),
-                                        )
-                                        .text_color(p.muted_fg)
-                                        .flex_shrink_0()
-                                        .accessibility_label(detail_label.clone())
-                                        .tooltip(detail_label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.mesh_expanded.remove(&detail_id_click) {
-                                                this.mesh_expanded.insert(detail_id_click.clone());
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
+                            .child(if telemetry_text.is_some() {
+                                Button::new(SharedString::from(format!("{detail_id}-toggle")))
+                                    .compact()
+                                    .custom(icon_button_style(p, false, cx))
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .icon(
+                                        Icon::new(IconName::ChevronRight)
+                                            .rotate(percentage(0.25 * chevron_progress)),
+                                    )
+                                    .text_color(p.muted_fg)
+                                    .flex_shrink_0()
+                                    .accessibility_label(detail_label.clone())
+                                    .tooltip(detail_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.mesh_expanded.remove(&detail_id_click) {
+                                            this.mesh_expanded.insert(detail_id_click.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex_shrink_0()
+                                    .into_any_element()
                             }),
                     )
                     .child(

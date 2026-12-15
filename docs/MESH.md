@@ -81,7 +81,7 @@ Tailscale 连接时自动校验并补齐运行组件（也可点击「安装 Tai
 
 - **终端 SSH**：支持 Tailscale 与 EasyTier 设备；首次点击弹出参数确认框（用户名、端口及是否记住此设备设置，凭据偏好随配置文件加密保存），后续可直接按默认系统终端启动连接，也可在菜单重新修改配置。
 - **Taildrop 文件传输**：支持向已连接的 Tailscale 在线设备发起系统多文件选择发送；双方均通过顶栏「后台任务」弹窗与系统通知实时呈现传输进度、速率与失败状态，支持发送中取消（`SendTaildropFiles` / `SubscribeTaildropInbox` 双向 gRPC 流），并在网络基础信息区提供「打开目录」与「标为已读」快捷入口（接收目录留空默认使用用户下载目录下的 `Taildrop` 文件夹）。
-- **可选 TailRemote 远程桌面**：可从「设置 → 更新与备份」或组网页头「远程桌面 ▾」按需下载并校验官方 Release 压缩包（独立进程运行，不静态链接进 Xrose），由默认浏览器访问对端桌面会话（地址可在菜单自定义覆盖）；同组网 Xrose 节点在线运行时自动广播监听端口，离线设备支持 Wake-on-LAN 唤醒。TailRemote 原生「Tailscale」页签依赖系统官方 Tailscale 客户端，无法检测 Xrose 内置用户态 Tailscale 端点；未安装官方客户端时，Xrose 启动 TailRemote 会自动开启其 `LAN / VPN` 直连模式（HTTP 端口 `7444`），可直接在 EasyTier 虚拟局域网内跨网访问。
+- **可选 TailRemote 远程桌面**：可从「设置 → 更新与备份」或组网页头「远程桌面 ▾」按需下载并校验官方 Release 压缩包，由默认浏览器访问对端桌面会话（地址可在菜单自定义覆盖）；同组网 Xrose 节点在线运行时自动广播监听端口，离线设备支持 Wake-on-LAN 唤醒。TailRemote 原生「Tailscale」页签依赖系统官方 Tailscale 客户端，无法检测 Xrose 内置用户态 Tailscale 端点；未安装官方客户端时，Xrose 启动 TailRemote 会自动开启其 `LAN / VPN` 直连模式（HTTP 端口 `7444`），可直接在 EasyTier 虚拟局域网内跨网访问。
 
 对已知地址的设备（含离线设备）可执行「探测设备」，结果在标签区显示 6 秒；已启用 WireGuard VPN 门户的 EasyTier 网络可在卡片与操作菜单直接查看并复制客户端配置文件。
 

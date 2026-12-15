@@ -111,7 +111,7 @@
 - **远端出口分流与遥测**：`service/mesh_gateway.rs` 为 `ExitRoutingMode::Rules` 启动独立内核进程，将活动配置按代理模式编译，使用随机认证的回环 SOCKS 入站，隔离 TUN、系统代理、PAC 与 API 端口。EasyTier 通过用户态 IPv4/IPv6 双栈 `tokio-smoltcp` 网关转发（`easytier_exit` 与 `easytier_gateway`），Tailscale 通过端点路由接入；远端主机处于直连或组网模式时，出口服务仍按自己的策略运行。工作进程同时汇总双后端对端遥测（P2P/中继路径、隧道协议、端点、中继区域、延迟、丢包率、NAT 类型与收发字节）。
 - **运行边界**：EasyTier 策略出口分流支持 IPv4 与 IPv6 TCP/UDP，不支持 ICMP，单包上限 8192 字节，IPv6 策略入口严格丢弃扩展头并拒收 RFC 8200 零校验和 UDPv6 报文；Rules 模式在网关就绪前注入 `xrose-exit-startup` 临时 ACL 并在运行期保持关闭入站 KCP/QUIC 加速。同一网络配置只有一个出口网关，远端策略正在引用该网关时，不能让系统出口与分流出口指向不同设备。Xray 出口策略进程暂不支持与本机 TUN/组网模式同时运行，服务明确拒绝该组合；sing-box 可并行运行。
 - **设备发现、远程协同与配置共享**：使用版本化 TCP 协议仅向已连接网络的成员发送握手，并在主机本地运行 TailRemote 时附带广播端口（`tailremote_port`）；共享码模式使用挑战应答，无认证模式通过 Noise NN 临时密钥协商传输本次共享数据密钥。预览在内存中完成，确认时以单次 SQLite 事务写入加密配置，协议本身、共享码与预览不落库；本地隐私或基础设施字段（如静态地址、监听、门户、私钥与 Auth Key）不参与跨端覆写。
-- **终端 SSH、Taildrop 进度与可选 TailRemote**：`system/terminal.rs` 验证主机与用户名后唤起 OS 默认终端连接 EasyTier / Tailscale 设备，单设备 SSH 偏好与自定义远程桌面 URL 经 ChaCha20-Poly1305 加密保存于 `mesh_peer_prefs`；Tailscale worker 通过双向 gRPC 流式调用 `SendTaildropFiles`、`SubscribeTaildropInbox`、`CancelTaildropReceiving` 与 `MarkTaildropInboxRead` 汇报字节进度并支持取消与默认下载目录 `Downloads/Taildrop`；`tailremote.rs` 按需下载校验 GitHub Release 中的官方可执行文件（不静态链接进 Xrose），以 CLI 子命令与浏览器 URL 驱动主机状态与唤醒。
+- **终端 SSH、Taildrop 进度与可选 TailRemote**：`system/terminal.rs` 验证主机与用户名后唤起 OS 默认终端连接 EasyTier / Tailscale 设备，单设备 SSH 偏好与自定义远程桌面 URL 经 ChaCha20-Poly1305 加密保存于 `mesh_peer_prefs`；Tailscale worker 通过双向 gRPC 流式调用 `SendTaildropFiles`、`SubscribeTaildropInbox`、`CancelTaildropReceiving` 与 `MarkTaildropInboxRead` 汇报字节进度并支持取消与默认下载目录 `Downloads/Taildrop`；`tailremote.rs` 按需下载校验 GitHub Release 中的官方可执行文件，以 CLI 子命令与浏览器 URL 驱动主机状态与唤醒。
 
 完整权限、路由隔离与构建细节见 [异地组网文档](MESH.md)。
 

@@ -1445,6 +1445,10 @@ impl AppView {
                                         p.row_bg(),
                                     )
                                 };
+                                let tailremote_tip = self.tr(
+                                    "可选组件，按需从 GitHub Release 下载并独立运行。",
+                                    "Optional component downloaded on demand from GitHub Release.",
+                                );
                                 d.child(
                                     div()
                                         .flex()
@@ -1455,23 +1459,29 @@ impl AppView {
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_col()
-                                                .gap_0p5()
+                                                .items_center()
+                                                .gap_1p5()
                                                 .child(
                                                     div().text_sm().text_color(p.fg).child(
                                                         self.tr(
-                                                            "TailRemote 远程桌面主机（可选）",
-                                                            "TailRemote host (optional)",
+                                                            "TailRemote 远程桌面主机",
+                                                            "TailRemote remote desktop host",
                                                         ),
                                                     ),
                                                 )
                                                 .child(
-                                                    div().text_xs().text_color(p.muted_fg).child(
-                                                        self.tr(
-                                                            "按需从 GitHub Release 下载并独立运行，不静态链接进 Xrose。",
-                                                            "Downloaded on demand from GitHub Release; never statically linked.",
-                                                        ),
-                                                    ),
+                                                    div()
+                                                        .id("settings-tailremote-info")
+                                                        .aria_label(tailremote_tip.clone())
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_color(p.muted_fg)
+                                                        .hover(|s| s.text_color(p.fg))
+                                                        .child(Icon::new(IconName::Info).size(px(14.)))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(tailremote_tip.clone())
+                                                                .build(window, cx)
+                                                        }),
                                                 ),
                                         )
                                         .child(

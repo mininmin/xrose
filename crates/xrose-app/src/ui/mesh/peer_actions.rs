@@ -902,8 +902,8 @@ impl AppView {
                     .child(if !status.installed {
                         tr(
                             lang,
-                            "可选远程桌面主机组件：将本机屏幕分享给同组网设备，由对方通过浏览器访问，不会静态链接进 Xrose。",
-                            "Optional remote desktop host component shared over your mesh and viewed in a browser.",
+                            "可选远程桌面主机组件，按需从 GitHub Release 下载并独立运行，供同组网设备通过浏览器访问本机桌面。",
+                            "Optional remote desktop host component downloaded on demand from GitHub Release and viewed in a browser.",
                         )
                         .to_string()
                     } else if status.needs_permission {

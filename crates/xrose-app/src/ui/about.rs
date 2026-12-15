@@ -59,8 +59,8 @@ impl AppView {
                 repo: "LewisOrton/tailremote",
                 license: "AGPL-3.0",
                 url: "https://github.com/LewisOrton/tailremote",
-                zh_desc: "可选的外部远程桌面主机组件，按需下载并独立运行，不静态链接进 Xrose，用于在组网设备间通过浏览器发起远程桌面控制。",
-                en_desc: "Optional external remote desktop host downloaded on demand (never statically linked) for browser-based remote desktop over mesh networks.",
+                zh_desc: "可选的外部远程桌面主机组件，按需下载并独立运行，用于在组网设备间通过浏览器发起远程桌面控制。",
+                en_desc: "Optional external remote desktop host downloaded on demand for browser-based remote desktop over mesh networks.",
             },
             CreditItem {
                 name: "GPUI Kit",
