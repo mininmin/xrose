@@ -118,8 +118,13 @@ jobs:
           sha256sum Xrose-* > SHA256SUMS
           flags=()
           if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" "${flags[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            --title "Xrose ${TAG#v}" Xrose-* SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber Xrose-* SHA256SUMS
+            gh release edit "$TAG" "${flags[@]}" --repo "$GITHUB_REPOSITORY" --draft=false --title "Xrose ${TAG#v}"
+          else
+            gh release create "$TAG" "${flags[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              --title "Xrose ${TAG#v}" Xrose-* SHA256SUMS
+          fi
 
   publish-packages:
     needs: publish
