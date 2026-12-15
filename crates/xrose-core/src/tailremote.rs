@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use crate::paths::AppPaths;
 use crate::{Error, Result};
 
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.1.0";
 pub const DEFAULT_PORT: u16 = 7443;
+pub const DEFAULT_DIRECT_PORT: u16 = 7444;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,8 +23,10 @@ pub struct TailRemoteStatus {
     pub managed: bool,
     pub version: Option<String>,
     pub running: bool,
+    pub direct_enabled: bool,
     pub url: Option<String>,
     pub direct_url: Option<String>,
+    pub direct_urls: Vec<String>,
     pub port: Option<u16>,
     pub needs_permission: bool,
     pub detail: Option<String>,
@@ -33,12 +36,12 @@ pub struct TailRemoteStatus {
 pub fn release_asset() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some((
-            "TailRemote-2.0.0-windows-x64.zip",
-            "6ab563c564409ccac4effe293b48ebb3e8191c15a18a0c6e69d0fc9598087f54",
+            "TailRemote-2.1.0-windows-x64.zip",
+            "67fe36f4b7b845783349549b4cbf426e1db182439bc975a5def16dafd417dab6",
         )),
         ("macos", "aarch64") => Some((
-            "TailRemote-2.0.0-arm64.zip",
-            "bc730fcb3c264c4e6e1d17ca38f4b63cac2a88aae1ba36e3481bf9ac8951f730",
+            "TailRemote-2.1.0-arm64.zip",
+            "3f8b22affcfd2f000ec3422c2941770bf74dd6f224bb820fd319bad13418ad12",
         )),
         _ => None,
     }
@@ -341,6 +344,28 @@ fn extract_http_url(raw: &str) -> Option<String> {
         .map(|token| token.trim_end_matches([',', ';', ')']).to_owned())
 }
 
+fn extract_paren_port(raw: &str) -> Option<u16> {
+    let after = raw.to_ascii_lowercase().split("port ").nth(1)?.to_owned();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u16>().ok().filter(|&p| p >= 1024)
+}
+
+fn push_direct_url(status: &mut TailRemoteStatus, url: String) {
+    status.direct_enabled = true;
+    if status.port.is_none()
+        && let Ok(parsed) = url::Url::parse(&url)
+        && let Some(port) = parsed.port()
+    {
+        status.port = Some(port);
+    }
+    if status.direct_url.is_none() {
+        status.direct_url = Some(url.clone());
+    }
+    if !status.direct_urls.contains(&url) {
+        status.direct_urls.push(url);
+    }
+}
+
 pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
     let mut status = TailRemoteStatus {
         host_supported: host_supported(),
@@ -353,12 +378,14 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
     let mut saw_explicit_state = false;
     let mut action_required = false;
     let mut in_action_section = false;
+    let mut in_direct_section = false;
     let mut action_items = Vec::new();
     let mut detail_parts = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             in_action_section = false;
+            in_direct_section = false;
             continue;
         }
         if in_action_section && let Some(item) = trimmed.strip_prefix("- ") {
@@ -368,12 +395,19 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
             }
             continue;
         }
+        if in_direct_section && let Some(item) = trimmed.strip_prefix("- ") {
+            if let Some(url) = extract_http_url(item) {
+                push_direct_url(&mut status, url);
+            }
+            continue;
+        }
         let Some((key, val)) = trimmed.split_once(':') else {
             continue;
         };
         let key_lc = key.trim().to_ascii_lowercase();
         let val = val.trim();
         in_action_section = key_lc == "action required";
+        in_direct_section = matches!(key_lc.as_str(), "direct" | "direct url" | "direct_url");
         match key_lc.as_str() {
             "version" => {
                 if !val.is_empty() {
@@ -414,14 +448,17 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
                 }
             }
             "direct" | "direct url" | "direct_url" => {
-                if let Some(url) = extract_http_url(val) {
+                let v = val.to_ascii_lowercase();
+                if v.starts_with("enabled") {
+                    status.direct_enabled = true;
                     if status.port.is_none()
-                        && let Ok(parsed) = url::Url::parse(&url)
-                        && let Some(port) = parsed.port()
+                        && let Some(port) = extract_paren_port(val)
                     {
                         status.port = Some(port);
                     }
-                    status.direct_url = Some(url);
+                }
+                if let Some(url) = extract_http_url(val) {
+                    push_direct_url(&mut status, url);
                 }
             }
             "permissions" => {
@@ -448,7 +485,11 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
         status.running = true;
     }
     if status.running && status.port.is_none() && !action_required {
-        status.port = Some(DEFAULT_PORT);
+        status.port = Some(if status.direct_enabled && status.url.is_none() {
+            DEFAULT_DIRECT_PORT
+        } else {
+            DEFAULT_PORT
+        });
     }
     if status.running
         && status.error.is_none()
@@ -516,7 +557,14 @@ pub async fn start_host(paths: &AppPaths) -> Result<TailRemoteStatus> {
     let args: &[&str] = &["start", "--headless"];
     let _ = run_cli(&bin, args, 15).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    Ok(query_status(paths).await)
+    let status = query_status(paths).await;
+    if status.url.is_none() && !status.direct_enabled {
+        // When only Xrose's embedded mesh is active (no official tailscaled),
+        // enable TailRemote's LAN / VPN Direct Network listener automatically.
+        let _ = run_cli(&bin, &["direct", "on"], 10).await;
+        return Ok(query_status(paths).await);
+    }
+    Ok(status)
 }
 
 pub async fn stop_host(paths: &AppPaths) -> Result<TailRemoteStatus> {
@@ -622,6 +670,7 @@ pub fn build_peer_url(
     custom_url: &str,
     host: &str,
     discovered_port: Option<u16>,
+    direct: bool,
 ) -> Result<String> {
     let custom = custom_url.trim();
     if !custom.is_empty() {
@@ -645,10 +694,15 @@ pub fn build_peer_url(
     } else {
         validated
     };
+    let (scheme, default_port) = if direct {
+        ("http", DEFAULT_DIRECT_PORT)
+    } else {
+        ("https", DEFAULT_PORT)
+    };
     let port = discovered_port
         .filter(|&p| p >= 1024)
-        .unwrap_or(DEFAULT_PORT);
-    Ok(format!("https://{bracketed}:{port}"))
+        .unwrap_or(default_port);
+    Ok(format!("{scheme}://{bracketed}:{port}"))
 }
 
 #[cfg(test)]
@@ -703,24 +757,49 @@ LastError: none
             win_action.error.as_deref(),
             Some("Install Tailscale for Windows")
         );
+
+        let win_direct = parse_status_output(
+            "Device:   demo-host\nVersion:  2.1.0\nStatus:   Ready\nURL:      (unavailable)\nDirect:   enabled (port 7444)\n  - http://192.0.2.10:7444/?token=fixture-a\n  - http://10.126.126.2:7444/?token=fixture-b\nDisplays:\n  - DISPLAY1\nSessions: none\nPeers:    unavailable (Install Tailscale for Windows)\n",
+            true,
+        );
+        assert!(win_direct.running);
+        assert!(win_direct.direct_enabled);
+        assert_eq!(win_direct.version.as_deref(), Some("2.1.0"));
+        assert_eq!(win_direct.port, Some(7444));
+        assert_eq!(
+            win_direct.direct_url.as_deref(),
+            Some("http://192.0.2.10:7444/?token=fixture-a")
+        );
+        assert_eq!(win_direct.direct_urls.len(), 2);
+        assert!(win_direct.error.is_none());
     }
 
     #[test]
     fn builds_and_validates_peer_urls() {
         assert_eq!(
-            build_peer_url("", "dev.example.ts.net", None).unwrap(),
+            build_peer_url("", "dev.example.ts.net", None, false).unwrap(),
             "https://dev.example.ts.net:7443"
         );
         assert_eq!(
-            build_peer_url("", "[fd7a:115c:a1e0::5]", Some(8443)).unwrap(),
+            build_peer_url("", "10.126.126.5", None, true).unwrap(),
+            "http://10.126.126.5:7444"
+        );
+        assert_eq!(
+            build_peer_url("", "[fd7a:115c:a1e0::5]", Some(8443), false).unwrap(),
             "https://[fd7a:115c:a1e0::5]:8443"
         );
         assert_eq!(
-            build_peer_url("http://100.64.0.12:7444/?token=abc", "100.64.0.12", None).unwrap(),
+            build_peer_url(
+                "http://100.64.0.12:7444/?token=abc",
+                "100.64.0.12",
+                None,
+                false
+            )
+            .unwrap(),
             "http://100.64.0.12:7444/?token=abc"
         );
-        assert!(build_peer_url("file:///etc/passwd", "100.64.0.12", None).is_err());
-        assert!(build_peer_url("javascript:alert(1)", "100.64.0.12", None).is_err());
+        assert!(build_peer_url("file:///etc/passwd", "100.64.0.12", None, false).is_err());
+        assert!(build_peer_url("javascript:alert(1)", "100.64.0.12", None, true).is_err());
     }
 
     #[test]

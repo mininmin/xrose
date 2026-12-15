@@ -1417,7 +1417,16 @@ impl AppView {
                                 let tr_status = self.snapshot.tailremote.clone();
                                 let tr_busy =
                                     self.snapshot.busy.iter().any(|b| b == "tailremote");
-                                let (badge_label, badge_fg, badge_bg) = if tr_status.running {
+                                let (badge_label, badge_fg, badge_bg) = if tr_status.running
+                                    && tr_status.url.is_none()
+                                    && tr_status.direct_enabled
+                                {
+                                    (
+                                        self.tr("运行中 · 直连", "Running · Direct"),
+                                        p.ok_text,
+                                        p.success.opacity(super::theme::SEMANTIC_ALPHA),
+                                    )
+                                } else if tr_status.running {
                                     (
                                         self.tr("运行中", "Running"),
                                         p.ok_text,

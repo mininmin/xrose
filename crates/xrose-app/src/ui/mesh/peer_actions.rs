@@ -503,7 +503,12 @@ impl AppView {
             .remote_desktop_host(provider, dns_suffix.as_deref())
             .unwrap_or_else(|| "127.0.0.1".to_owned());
         let discovered_port = peer.xrose.as_ref().and_then(|x| x.tailremote_port);
-        let default_url = build_peer_url("", &host, discovered_port)
+        let discovered_direct = peer
+            .xrose
+            .as_ref()
+            .map(|x| x.tailremote_direct)
+            .unwrap_or(provider == MeshProvider::EasyTier);
+        let default_url = build_peer_url("", &host, discovered_port, discovered_direct)
             .unwrap_or_else(|_| format!("https://{host}:{DEFAULT_PORT}"));
 
         let key = peer_pref_key(&profile_id, &peer_id);
@@ -755,6 +760,17 @@ impl AppView {
 
         let status_clone = status.clone();
         let hide_ips = self.hide_ips;
+        let mesh_ips: Vec<String> = self
+            .snapshot
+            .mesh
+            .networks
+            .iter()
+            .filter(|n| n.phase == xrose_core::mesh::MeshPhase::Connected)
+            .flat_map(|n| n.addresses.iter())
+            .filter_map(|addr| addr.split('/').next())
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_owned)
+            .collect();
         let suffixes: Vec<String> = self
             .snapshot
             .mesh
@@ -785,6 +801,7 @@ impl AppView {
                         busy,
                         lang,
                         hide_ips,
+                        &mesh_ips,
                         &suffixes,
                         view.clone(),
                         &palette(cx),
@@ -798,11 +815,19 @@ impl AppView {
         busy: bool,
         lang: Language,
         hide_ips: bool,
+        mesh_ips: &[String],
         suffixes: &[String],
         view: gpui_kit::WeakEntity<Self>,
         p: &Palette,
     ) -> gpui_kit::Div {
-        let (badge_label, badge_fg, badge_bg) = if status.running {
+        let direct_only = status.running && status.url.is_none() && status.direct_enabled;
+        let (badge_label, badge_fg, badge_bg) = if direct_only {
+            (
+                tr(lang, "直连模式", "LAN / VPN"),
+                p.ok_text,
+                p.success.opacity(SEMANTIC_ALPHA),
+            )
+        } else if status.running {
             (
                 tr(lang, "运行中", "Running"),
                 p.ok_text,
@@ -814,17 +839,30 @@ impl AppView {
             (tr(lang, "未安装", "Not installed"), p.muted_fg, p.row_bg())
         };
         let suffix_refs: Vec<&str> = suffixes.iter().map(String::as_str).collect();
-        let url_display = status
-            .direct_url
-            .as_deref()
-            .or(status.url.as_deref())
-            .map(|u| mask_url_for_display(u, hide_ips, &suffix_refs));
+        let preferred_direct_url = status
+            .direct_urls
+            .iter()
+            .find(|url| mesh_ips.iter().any(|ip| url.contains(ip.as_str())))
+            .map(String::as_str)
+            .or(status.direct_url.as_deref());
+        let active_url = if direct_only {
+            preferred_direct_url.or(status.url.as_deref())
+        } else {
+            status.url.as_deref().or(preferred_direct_url)
+        };
+        let url_display = active_url.map(|u| mask_url_for_display(u, hide_ips, &suffix_refs));
 
         let view_refresh = view.clone();
         let view_toggle = view.clone();
         let view_panel = view.clone();
         let view_install = view.clone();
         let view_copy = view;
+
+        let port = status.port.unwrap_or(if direct_only {
+            xrose_core::tailremote::DEFAULT_DIRECT_PORT
+        } else {
+            DEFAULT_PORT
+        });
 
         div()
             .w(px(TAILREMOTE_POPOVER_WIDTH))
@@ -865,34 +903,44 @@ impl AppView {
                         tr(
                             lang,
                             "可选远程桌面主机组件：将本机屏幕分享给同组网设备，由对方通过浏览器访问，不会静态链接进 Xrose。",
-                            "Optional remote desktop host component shared over your mesh via HTTPS and viewed in a browser.",
+                            "Optional remote desktop host component shared over your mesh and viewed in a browser.",
                         )
+                        .to_string()
                     } else if status.needs_permission {
                         tr(
                             lang,
                             "系统辅助功能或屏幕录制权限未授权，请打开 TailRemote 控制面板完成授权。",
                             "Screen recording or accessibility permission required; open TailRemote panel to grant access.",
                         )
+                        .to_string()
+                    } else if direct_only {
+                        if lang == Language::Zh {
+                            format!(
+                                "已通过 LAN / VPN 直连模式运行（端口 {port}）。TailRemote 的「Tailscale」页签仅检测官方 Tailscale 客户端，无法识别 Xrose 内置用户态 Tailscale；搭配 EasyTier 可直接跨网互通，也可复制下方直连地址在同网浏览器打开。"
+                            )
+                        } else {
+                            format!(
+                                "Running in LAN / VPN Direct mode (port {port}). TailRemote's Tailscale tab only detects the official Tailscale client, not Xrose's embedded Tailscale; use EasyTier for cross-network access or copy the direct URL below."
+                            )
+                        }
                     } else if status.running {
                         tr(
                             lang,
                             "本机远程桌面主机已在运行，可在组网设备列表通过监视器图标快速打开。",
                             "Host is running; open peers from their quick action icon or copy the host URL.",
                         )
+                        .to_string()
                     } else {
                         tr(
                             lang,
                             "已就绪，点击下方“启动主机”以允许组网设备访问本机桌面。",
                             "Ready. Start the host so mesh peers can connect from their browser.",
                         )
+                        .to_string()
                     }),
             )
             .when_some(url_display, |d, url_text| {
-                let raw_copy = status
-                    .direct_url
-                    .clone()
-                    .or_else(|| status.url.clone())
-                    .unwrap_or_default();
+                let raw_copy = active_url.unwrap_or_default().to_owned();
                 let toast_msg = tr(lang, "已复制访问地址", "Host URL copied");
                 d.child(
                     div()

@@ -11,7 +11,7 @@ impl AppService {
         &self,
         profile_id: &str,
         peer_id: &str,
-    ) -> Result<(MeshProvider, String, Option<u16>, String)> {
+    ) -> Result<(MeshProvider, String, Option<u16>, bool, String)> {
         let mesh = self.inner.mesh.snapshot();
         let net = mesh
             .networks
@@ -30,7 +30,18 @@ impl AppService {
             .ssh_host(net.provider, net.dns_suffix.as_deref())
             .ok_or_else(|| Error::other("目标设备暂无可用的虚拟地址或域名"))?;
         let discovered_port = peer.xrose.as_ref().and_then(|x| x.tailremote_port);
-        Ok((net.provider, host, discovered_port, peer.name.clone()))
+        let discovered_direct = peer
+            .xrose
+            .as_ref()
+            .map(|x| x.tailremote_direct)
+            .unwrap_or(net.provider == MeshProvider::EasyTier);
+        Ok((
+            net.provider,
+            host,
+            discovered_port,
+            discovered_direct,
+            peer.name.clone(),
+        ))
     }
 
     pub fn save_mesh_peer_prefs(
@@ -48,7 +59,7 @@ impl AppService {
         };
         if !prefs.tailremote_url.trim().is_empty() {
             prefs.tailremote_url =
-                crate::tailremote::build_peer_url(&prefs.tailremote_url, "127.0.0.1", None)?;
+                crate::tailremote::build_peer_url(&prefs.tailremote_url, "127.0.0.1", None, false)?;
         } else {
             prefs.tailremote_url.clear();
         }
@@ -76,7 +87,7 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let result: Result<()> = (|| {
-                let (_, host, _, _) = service.resolve_peer_host(&profile_id, &peer_id)?;
+                let (_, host, _, _, _) = service.resolve_peer_host(&profile_id, &peer_id)?;
                 let validated_user = crate::system::terminal::validate_ssh_user(&user)?;
                 let port = crate::system::terminal::effective_port(port);
                 if remember {
@@ -253,7 +264,7 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let result: Result<String> = (|| {
-                let (_, host, discovered_port, _) =
+                let (_, host, discovered_port, discovered_direct, _) =
                     service.resolve_peer_host(&profile_id, &peer_id)?;
                 let key = peer_pref_key(&profile_id, &peer_id);
                 let custom_url = service
@@ -263,7 +274,12 @@ impl AppService {
                     .get(&key)
                     .map(|p| p.tailremote_url.clone())
                     .unwrap_or_default();
-                crate::tailremote::build_peer_url(&custom_url, &host, discovered_port)
+                crate::tailremote::build_peer_url(
+                    &custom_url,
+                    &host,
+                    discovered_port,
+                    discovered_direct,
+                )
             })();
             match result {
                 Ok(url) => {
@@ -282,8 +298,8 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let target = match service.resolve_peer_host(&profile_id, &peer_id) {
-                Ok((_, _, _, name)) if !name.trim().is_empty() => name,
-                Ok((_, host, _, _)) => host,
+                Ok((_, _, _, _, name)) if !name.trim().is_empty() => name,
+                Ok((_, host, _, _, _)) => host,
                 Err(_) => {
                     let mesh = service.inner.mesh.snapshot();
                     let fallback = mesh

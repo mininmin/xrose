@@ -30,6 +30,8 @@ pub struct Hello {
     pub open_share: bool,
     #[serde(default)]
     pub tailremote_port: Option<u16>,
+    #[serde(default)]
+    pub tailremote_direct: bool,
 }
 
 impl Hello {
@@ -40,6 +42,7 @@ impl Hello {
             subnets,
             open_share: false,
             tailremote_port: None,
+            tailremote_direct: false,
         }
     }
     fn validate(&self) -> Result<()> {

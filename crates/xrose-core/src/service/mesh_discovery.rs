@@ -130,8 +130,13 @@ fn listen(listener: TcpListener, ip: IpAddr, weak: Weak<Inner>) -> JoinHandle<()
             let mut hello = Hello::local(p.advertised_subnets.clone());
             {
                 let tr = inner.tailremote.read();
-                if tr.running {
-                    hello.tailremote_port = tr.port.or(Some(crate::tailremote::DEFAULT_PORT));
+                if tr.running && (tr.url.is_some() || tr.direct_enabled) {
+                    hello.tailremote_port = tr.port.or(Some(if tr.direct_enabled {
+                        crate::tailremote::DEFAULT_DIRECT_PORT
+                    } else {
+                        crate::tailremote::DEFAULT_PORT
+                    }));
+                    hello.tailremote_direct = tr.url.is_none() && tr.direct_enabled;
                 }
             }
             let relay_password = ip.is_loopback().then(|| inner.mesh.sync_password.clone());
