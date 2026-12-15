@@ -1054,6 +1054,7 @@ mod tests {
                 protocol: crate::mesh::ForwardProtocol::Udp,
                 listen,
                 target: "192.0.2.2:5353".parse().unwrap(),
+                http: None,
             };
             forwards.apply(&[rule]).await.unwrap();
             let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1228,11 +1229,13 @@ mod tests {
                 protocol: ForwardProtocol::Tcp,
                 listen,
                 target: tcp_target,
+                http: None,
             };
             let udp = PortForward {
                 protocol: ForwardProtocol::Udp,
                 listen,
                 target: udp_target,
+                http: None,
             };
             forwards.apply(std::slice::from_ref(&tcp)).await.unwrap();
             let mut client = TcpStream::connect(listen).await.unwrap();

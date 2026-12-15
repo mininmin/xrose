@@ -741,6 +741,7 @@ impl Backend {
                     protocol: service.protocol,
                     listen: (ip, service.port).into(),
                     target: service.target,
+                    http: service.http.clone(),
                 });
             }
         }

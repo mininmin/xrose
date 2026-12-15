@@ -647,6 +647,7 @@ mod tests {
             protocol: crate::mesh::ForwardProtocol::Tcp,
             port: 18080,
             target: "127.0.0.1:8080".parse().unwrap(),
+            http: None,
         };
         source.service_forwards.push(service.clone());
         local.service_forwards.push(crate::mesh::ServiceForward {

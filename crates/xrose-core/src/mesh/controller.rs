@@ -945,6 +945,7 @@ mod tests {
                 protocol: super::super::ForwardProtocol::Tcp,
                 port: 18080,
                 target: "127.0.0.1:8080".parse().unwrap(),
+                http: None,
             });
         controller.networks.write().push(MeshRuntimeView {
             profile_id: id.clone(),
@@ -1002,6 +1003,7 @@ mod tests {
             protocol: super::super::ForwardProtocol::Tcp,
             port: 18080,
             target: "127.0.0.1:8080".parse().unwrap(),
+            http: None,
         });
         let (old, next) = controller
             .forward_edit(&id, None, Some(service.clone()))

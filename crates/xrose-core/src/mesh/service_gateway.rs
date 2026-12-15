@@ -72,7 +72,11 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, "Service request rejected")
 }
 
-fn target(rules: &Rules, protocol: ForwardProtocol, destination: SocketAddr) -> Option<SocketAddr> {
+fn target(
+    rules: &Rules,
+    protocol: ForwardProtocol,
+    destination: SocketAddr,
+) -> Option<ServiceForward> {
     // sing-box maps only the endpoint's own addresses to these exact loopback IPs.
     if destination.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST)
         && destination.ip() != IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
@@ -83,7 +87,7 @@ fn target(rules: &Rules, protocol: ForwardProtocol, destination: SocketAddr) -> 
         .borrow()
         .iter()
         .find(|r| r.protocol == protocol && r.port == destination.port())
-        .map(|r| r.target)
+        .cloned()
 }
 
 async fn read_address(socket: &mut TcpStream) -> io::Result<SocketAddr> {
@@ -123,24 +127,39 @@ async fn serve(mut socket: TcpStream, password: &str, mut rules: Rules) -> io::R
         .await
         .map_err(|_| invalid())??;
     if command == 1 {
-        let Some(address) = target(&rules, ForwardProtocol::Tcp, destination) else {
+        let Some(rule) = target(&rules, ForwardProtocol::Tcp, destination) else {
             socket.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             return Err(invalid());
         };
-        let mut upstream = tokio::time::timeout(TIMEOUT, TcpStream::connect(address))
+        let upstream = tokio::time::timeout(TIMEOUT, TcpStream::connect(rule.target))
             .await
             .map_err(|_| invalid())??;
-        if target(&rules, ForwardProtocol::Tcp, destination) != Some(address) {
+        if target(&rules, ForwardProtocol::Tcp, destination).as_ref() != Some(&rule) {
             return Err(invalid());
         }
         socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
-        let copy = tokio::io::copy_bidirectional(&mut socket, &mut upstream);
+        let copy = async {
+            if let Some(rewrite) = rule.http.as_ref() {
+                let scope = format!("svc:{}->{}", rule.port, rule.target);
+                super::http_rewrite::proxy_http_tcp(socket, upstream, rule.target, rewrite, &scope)
+                    .await
+            } else {
+                let (mut socket, mut upstream) = (socket, upstream);
+                tokio::io::copy_bidirectional(&mut socket, &mut upstream)
+                    .await
+                    .map(|_| ())
+            }
+        };
         tokio::pin!(copy);
         loop {
             tokio::select! {
                 result = &mut copy => { result?; break; }
                 changed = rules.changed() => {
-                    if changed.is_err() || target(&rules, ForwardProtocol::Tcp, destination).is_none() { break; }
+                    if changed.is_err()
+                        || target(&rules, ForwardProtocol::Tcp, destination).as_ref() != Some(&rule)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -205,13 +224,13 @@ async fn udp(mut control: TcpStream, mut rules: Rules) -> io::Result<()> {
             _ = control.read(&mut byte) => break,
             changed = rules.changed() => {
                 if changed.is_err() { break; }
-                sessions.retain(|destination, (address, _, _)| target(&rules, ForwardProtocol::Udp, *destination) == Some(*address));
+                sessions.retain(|destination, (address, _, _)| target(&rules, ForwardProtocol::Udp, *destination).map(|r| r.target) == Some(*address));
             }
             Some(Ok((destination, id))) = tasks.join_next(), if !tasks.is_empty() => {
                 if sessions.get(&destination).is_some_and(|(_, generation, _)| *generation == id) { sessions.remove(&destination); }
             }
             Some((destination, address, data)) = received.recv() => {
-                if target(&rules, ForwardProtocol::Udp, destination) == Some(address) {
+                if target(&rules, ForwardProtocol::Udp, destination).map(|r| r.target) == Some(address) {
                     if let Some(peer) = peer { relay.send_to(&encode(destination, &data), peer).await?; }
                 }
             }
@@ -219,7 +238,7 @@ async fn udp(mut control: TcpStream, mut rules: Rules) -> io::Result<()> {
                 let (n, source) = packet?;
                 if !source.ip().is_loopback() || peer.is_some_and(|p| p != source) { continue; }
                 let Some((destination, body)) = decode(&buffer[..n]) else { continue; };
-                let Some(address) = target(&rules, ForwardProtocol::Udp, destination) else { continue; };
+                let Some(address) = target(&rules, ForwardProtocol::Udp, destination).map(|r| r.target) else { continue; };
                 peer = Some(source);
                 if sessions.get(&destination).is_some_and(|(a, _, _)| *a != address) { sessions.remove(&destination); }
                 if !sessions.contains_key(&destination) && tasks.len() < LIMIT {
@@ -260,11 +279,11 @@ async fn udp_session(
     loop {
         tokio::select! {
             changed = rules.changed() => {
-                if changed.is_err() || target(&rules, ForwardProtocol::Udp, destination) != Some(address) { break; }
+                if changed.is_err() || target(&rules, ForwardProtocol::Udp, destination).map(|r| r.target) != Some(address) { break; }
             }
             packet = input.recv() => {
                 let Some(data) = packet else { break; };
-                if target(&rules, ForwardProtocol::Udp, destination) != Some(address) { break; }
+                if target(&rules, ForwardProtocol::Udp, destination).map(|r| r.target) != Some(address) { break; }
                 socket.send(&data).await?;
             }
             received = socket.recv(&mut buffer) => {
@@ -328,6 +347,7 @@ mod tests {
                 protocol: ForwardProtocol::Tcp,
                 port: first.port(),
                 target,
+                http: None,
             };
             let two = ServiceForward {
                 port: second.port(),
@@ -394,6 +414,7 @@ mod tests {
                 protocol: ForwardProtocol::Udp,
                 port: 18080,
                 target,
+                http: None,
             };
             let two = ServiceForward {
                 port: 18081,

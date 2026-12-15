@@ -190,11 +190,13 @@ pub async fn check_configuration(paths: &crate::paths::AppPaths) -> Result<()> {
                 protocol: super::ForwardProtocol::Tcp,
                 port: 28080,
                 target: "127.0.0.1:8080".parse().unwrap(),
+                http: None,
             },
             super::ServiceForward {
                 protocol: super::ForwardProtocol::Udp,
                 port: 25353,
                 target: "[::1]:5353".parse().unwrap(),
+                http: None,
             },
         ];
         let mut config = crate::adapters::singbox::compile_mesh(

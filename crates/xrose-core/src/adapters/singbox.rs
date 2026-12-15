@@ -2963,11 +2963,13 @@ mod tests {
                     protocol: ForwardProtocol::Tcp,
                     port: 18080,
                     target: "192.0.2.10:80".parse().unwrap(),
+                    http: None,
                 },
                 ServiceForward {
                     protocol: ForwardProtocol::Udp,
                     port: 15353,
                     target: "[::1]:5353".parse().unwrap(),
+                    http: None,
                 },
             ],
             ..Default::default()

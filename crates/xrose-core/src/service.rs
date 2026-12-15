@@ -751,6 +751,7 @@ struct Inner {
     taildrop_tracker: Mutex<tasks::TaildropTracker>,
     mesh_peer_prefs: RwLock<BTreeMap<String, crate::mesh::MeshPeerPrefs>>,
     tailremote: RwLock<crate::tailremote::TailRemoteStatus>,
+    tailremote_bridges: mesh_tools::TailRemoteBridgeManager,
     mcp: Arc<crate::mcp::McpEngine>,
 }
 
@@ -943,6 +944,7 @@ impl AppService {
             taildrop_tracker: Default::default(),
             mesh_peer_prefs: RwLock::new(mesh_peer_prefs),
             tailremote: RwLock::new(initial_tailremote),
+            tailremote_bridges: mesh_tools::TailRemoteBridgeManager::default(),
             mcp,
         });
         let service = Self {
@@ -7491,6 +7493,7 @@ impl AppService {
     fn shutdown_inner(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         self.inner.mcp.stop_owner();
+        self.inner.tailremote_bridges.clear_all();
         self.inner.mesh_reconnect.lock().close();
         let mesh_service = self.clone();
         let proxy_service = self.clone();
@@ -8605,6 +8608,7 @@ mod tests {
             protocol: ForwardProtocol::Tcp,
             port: 18080,
             target: "127.0.0.1:8080".parse().unwrap(),
+            http: None,
         };
         service
             .edit_mesh_service(&profile.id, None, Some(rule.clone()))

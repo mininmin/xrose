@@ -2,6 +2,7 @@
 mod advanced;
 mod forwards;
 mod peer_actions;
+mod peer_detail;
 use super::{
     AppView,
     menus::{self, MenuTarget},
@@ -26,8 +27,8 @@ pub(crate) use peer_actions::{RemoteDesktopDialogState, SshConnectDialogState};
 use xrose_core::mesh::{
     EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
     EasyTierAclProtocol, EasyTierAclRule, EasyTierOptions, EasyTierSecureMode, EasyTierVpnPortal,
-    ExitRoutingMode, MeshPeer, MeshPhase, MeshProfile, MeshProfileView, MeshProvider,
-    MeshRuntimeView, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
+    ExitRoutingMode, MeshPhase, MeshProfile, MeshProfileView, MeshProvider, MeshRuntimeView,
+    MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
 };
 use xrose_core::service::ToastLevel;
 use xrose_core::settings::Language;
@@ -141,6 +142,7 @@ pub(crate) struct MeshForm {
     exit_node: Entity<InputState>,
     advertised: Entity<InputState>,
     forwards: Entity<InputState>,
+    existing_port_forwards: Vec<xrose_core::mesh::PortForward>,
     service_forwards: Vec<xrose_core::mesh::ServiceForward>,
     outbound_port: Entity<InputState>,
     advertise_exit: bool,
@@ -210,6 +212,7 @@ impl MeshForm {
             exit_node: super::text_input(window, cx, "peer-host / 10.126.126.1"),
             advertised: super::text_input(window, cx, "192.168.10.0/24"),
             forwards: super::text_input(window, cx, "tcp://127.0.0.1:8080/10.126.126.2:80"),
+            existing_port_forwards: Vec::new(),
             service_forwards: Vec::new(),
             outbound_port: super::text_input(window, cx, "1024–65535"),
             advertise_exit: false,
@@ -297,6 +300,7 @@ impl MeshForm {
     }
 
     fn load(&mut self, profile: MeshProfileView, window: &mut Window, cx: &mut Context<AppView>) {
+        self.existing_port_forwards = profile.port_forwards.clone();
         self.service_forwards = profile.service_forwards.clone();
         self.advanced_open = false;
         self.et_secure_has_key = profile.easytier.secure_mode.has_private_key;
@@ -573,7 +577,19 @@ impl MeshForm {
             advertised_subnets: list(&self.advertised),
             port_forwards: list(&self.forwards)
                 .iter()
-                .map(|v| xrose_core::mesh::PortForward::parse(v))
+                .map(|v| {
+                    let mut parsed = xrose_core::mesh::PortForward::parse(v)?;
+                    if parsed.protocol == xrose_core::mesh::ForwardProtocol::Tcp
+                        && let Some(prev) = self.existing_port_forwards.iter().find(|old| {
+                            old.protocol == parsed.protocol
+                                && old.listen == parsed.listen
+                                && old.target == parsed.target
+                        })
+                    {
+                        parsed.http = prev.http.clone();
+                    }
+                    Ok(parsed)
+                })
                 .collect::<xrose_core::Result<Vec<_>>>()?,
             outbound_port: if value(&self.outbound_port).is_empty() {
                 0
@@ -759,78 +775,85 @@ fn toggle_mesh_section(collapsed: &mut std::collections::HashSet<String>, profil
     }
 }
 
-fn empty_grid_field(label: SharedString, p: &Palette) -> Div {
+fn toggle_peer_accordion(current: &mut Option<String>, key: String) {
+    if current.as_deref() == Some(key.as_str()) {
+        *current = None;
+    } else {
+        *current = Some(key);
+    }
+}
+
+fn is_compact_mesh_width(width: Pixels) -> bool {
+    width < px(super::theme::HEADER_COMPACT_WINDOW_WIDTH)
+}
+
+fn secondary_tile_columns(count: usize, compact: bool) -> usize {
+    if count == 0 {
+        0
+    } else if compact {
+        1
+    } else {
+        count.min(3)
+    }
+}
+
+fn mesh_metric_tile(
+    icon: IconName,
+    label: SharedString,
+    content: impl IntoElement,
+    p: &Palette,
+) -> Div {
     div()
         .flex()
         .flex_col()
+        .gap_1()
         .min_w(px(0.))
-        .child(div().text_xs().text_color(p.muted_fg).child(label))
-        .child(div().text_sm().text_color(p.muted_fg).py_1().child("—"))
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(p.row_bg())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(p.muted_fg)
+                .child(Icon::new(icon).size(px(13.)))
+                .child(label),
+        )
+        .child(content)
 }
 
-pub(super) fn format_peer_telemetry(
-    peer: &MeshPeer,
-    provider: MeshProvider,
-    lang: Language,
-    hide_ips: bool,
-    suffixes: &[&str],
-) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(ep) = peer
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!(
-            "{} {}",
-            tr(lang, "物理端点", "Endpoint"),
-            xrose_core::privacy::mask_mesh_endpoint(ep, suffixes, hide_ips)
-        ));
+fn empty_tile_value(p: &Palette) -> Div {
+    div().text_sm().text_color(p.muted_fg).py_1().child("—")
+}
+
+fn peer_capability_badge(
+    id: SharedString,
+    icon: IconName,
+    label: SharedString,
+    compact: bool,
+    p: &Palette,
+) -> AnyElement {
+    if compact {
+        div()
+            .id(id)
+            .w(px(22.))
+            .h(px(22.))
+            .rounded_full()
+            .bg(p.info.opacity(0.1))
+            .text_color(p.info)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .child(Icon::new(icon).size(px(12.)))
+            .into_any_element()
+    } else {
+        pill(label, p.info, p.info.opacity(0.1)).into_any_element()
     }
-    if peer.connection.as_deref() == Some("relay")
-        && let Some(region) = peer
-            .relay_region
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let display = if hide_ips {
-            xrose_core::privacy::mask_magic_dns_name(region, suffixes)
-        } else {
-            region.to_string()
-        };
-        parts.push(format!("{} {display}", tr(lang, "中继节点", "Relay")));
-    }
-    if let Some(nat) = peer
-        .nat_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!(
-            "NAT {}",
-            xrose_core::mesh::format_nat_type(nat, lang == Language::Zh)
-        ));
-    }
-    if let Some(loss) = peer.loss_rate {
-        parts.push(format!(
-            "{} {:.1}%",
-            tr(lang, "丢包", "Loss"),
-            (loss * 100.0).clamp(0.0, 100.0)
-        ));
-    }
-    if peer.tx_bytes.is_some() || peer.rx_bytes.is_some() {
-        parts.push(format!(
-            "↑ {} ↓ {}",
-            xrose_core::util::format_bytes(peer.tx_bytes.unwrap_or(0)),
-            xrose_core::util::format_bytes(peer.rx_bytes.unwrap_or(0))
-        ));
-    }
-    if provider == MeshProvider::Tailscale && peer.can_receive_files {
-        parts.push(tr(lang, "支持 Taildrop", "Taildrop ready").to_string());
-    }
-    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -845,7 +868,6 @@ impl AppView {
     fn mesh_text(
         &self,
         id: String,
-        label: &str,
         values: Vec<String>,
         kind: MeshTextKind,
         p: &Palette,
@@ -949,7 +971,6 @@ impl AppView {
                 }))
         });
         // Keep the trailing disclosure aligned for addresses and routes so leading values stay flush.
-        let has_label = !label.is_empty();
         let trailing_disclosure = matches!(kind, MeshTextKind::Address | MeshTextKind::Routes);
         let fill_width = expanded || (trailing_disclosure && overflow);
         let value_body =
@@ -985,7 +1006,8 @@ impl AppView {
             .id(SharedString::from(format!("{id}-content")))
             .group(group.clone())
             .flex()
-            .items_start()
+            .when(!expanded, |d| d.items_center())
+            .when(expanded, |d| d.items_start())
             .gap_1()
             .max_w_full()
             .min_w(px(0.))
@@ -1012,35 +1034,24 @@ impl AppView {
                             .toast(ToastLevel::Success, this.tr("已复制", "Copied"));
                     })),
             );
-        let text = div()
+        div()
             .relative()
             .flex()
             .flex_1()
             .w_full()
             .min_w(px(0.))
-            .when(has_label, |d| {
-                d.text_sm().font_weight(FontWeight::MEDIUM).text_color(p.fg)
-            })
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.fg)
             .when(
-                matches!(kind, MeshTextKind::Address | MeshTextKind::Routes),
+                matches!(
+                    kind,
+                    MeshTextKind::Address | MeshTextKind::Routes | MeshTextKind::MagicDns
+                ),
                 |d| d.font_family(cx.theme().mono_font_family.clone()),
             )
             .child(measure)
-            .child(content);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .when(has_label, |d| {
-                d.gap_0p5().child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_fg)
-                        .child(label.to_owned()),
-                )
-            })
-            .child(text)
+            .child(content)
     }
 
     pub(crate) fn open_mesh_dialog(
@@ -1602,193 +1613,216 @@ impl AppView {
         if !show_full_grid && local_name.is_empty() {
             return None;
         }
-        let mut grid = div()
-            .grid()
-            .grid_cols(4)
-            .gap_4()
-            .w_full()
-            .min_w(px(0.))
-            .child(
-                div()
-                    .col_span(1)
-                    .min_w(px(0.))
-                    .child(if local_name.is_empty() {
-                        empty_grid_field(self.tr("本机设备名", "Local device name"), p)
-                            .into_any_element()
-                    } else {
-                        self.mesh_text(
-                            format!("mesh-{}-local-name", profile.id),
-                            &self.tr("本机设备名", "Local device name"),
-                            vec![local_name.to_owned()],
-                            MeshTextKind::Plain,
-                            p,
-                            window,
-                            cx,
-                        )
-                        .into_any_element()
-                    }),
-            );
-        if show_full_grid {
-            grid = grid
-                .child(
-                    div()
-                        .col_span(1)
-                        .min_w(px(0.))
-                        .child(if state.addresses.is_empty() {
-                            empty_grid_field(self.tr("虚拟地址", "Addresses"), p).into_any_element()
-                        } else {
-                            self.mesh_text(
-                                format!("mesh-{}-addresses", profile.id),
-                                &self.tr("虚拟地址", "Addresses"),
-                                state.addresses.clone(),
-                                MeshTextKind::Address,
-                                p,
-                                window,
-                                cx,
-                            )
-                            .into_any_element()
-                        }),
+        let compact = is_compact_mesh_width(window.viewport_size().width);
+        let local_name_tile = mesh_metric_tile(
+            IconName::Server,
+            self.tr("本机设备", "Local device"),
+            if local_name.is_empty() {
+                empty_tile_value(p).into_any_element()
+            } else {
+                self.mesh_text(
+                    format!("mesh-{}-local-name", profile.id),
+                    vec![local_name.to_owned()],
+                    MeshTextKind::Plain,
+                    p,
+                    window,
+                    cx,
                 )
-                .child(
-                    div()
-                        .col_span(2)
-                        .min_w(px(0.))
-                        .child(if state.routes.is_empty() {
-                            empty_grid_field(self.tr("网段与路由", "Networks and routes"), p)
-                                .into_any_element()
-                        } else {
-                            self.mesh_text(
-                                format!("mesh-{}-routes", profile.id),
-                                &self.tr("网段与路由", "Networks and routes"),
-                                state.routes.clone(),
-                                MeshTextKind::Routes,
-                                p,
-                                window,
-                                cx,
-                            )
-                            .into_any_element()
-                        }),
-                );
-            if let Some(suffix) = &state.dns_suffix {
-                grid = grid.child(div().col_span_full().min_w(px(0.)).child(self.mesh_text(
+                .into_any_element()
+            },
+            p,
+        );
+        if !show_full_grid {
+            return Some(div().w_full().min_w(px(0.)).child(local_name_tile));
+        }
+
+        let addresses_tile = mesh_metric_tile(
+            IconName::Network,
+            self.tr("虚拟地址", "Addresses"),
+            if state.addresses.is_empty() {
+                empty_tile_value(p).into_any_element()
+            } else {
+                self.mesh_text(
+                    format!("mesh-{}-addresses", profile.id),
+                    state.addresses.clone(),
+                    MeshTextKind::Address,
+                    p,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            },
+            p,
+        );
+        let routes_tile = mesh_metric_tile(
+            IconName::Route,
+            self.tr("网段与路由", "Networks and routes"),
+            if state.routes.is_empty() {
+                empty_tile_value(p).into_any_element()
+            } else {
+                self.mesh_text(
+                    format!("mesh-{}-routes", profile.id),
+                    state.routes.clone(),
+                    MeshTextKind::Routes,
+                    p,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            },
+            p,
+        );
+        let primary_row = if compact {
+            div()
+                .grid()
+                .grid_cols(2)
+                .gap_2()
+                .w_full()
+                .min_w(px(0.))
+                .child(local_name_tile)
+                .child(addresses_tile)
+                .child(div().col_span(2).min_w(px(0.)).child(routes_tile))
+        } else {
+            div()
+                .grid()
+                .grid_cols(3)
+                .gap_2()
+                .w_full()
+                .min_w(px(0.))
+                .child(local_name_tile)
+                .child(addresses_tile)
+                .child(routes_tile)
+        };
+
+        let mut secondary_tiles: Vec<Div> = Vec::new();
+        if let Some(suffix) = &state.dns_suffix {
+            secondary_tiles.push(mesh_metric_tile(
+                IconName::Globe,
+                SharedString::from("MagicDNS"),
+                self.mesh_text(
                     format!("mesh-{}-dns", profile.id),
-                    "MagicDNS",
                     vec![format!("*.{suffix}")],
                     MeshTextKind::MagicDns,
                     p,
                     window,
                     cx,
-                )));
-            }
-            if let Some(nat) = &state.local_nat_type {
-                let lang = self.lang();
-                grid = grid.child(
-                    div().col_span(2).min_w(px(0.)).child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted_fg)
-                                    .child(self.tr("本机 NAT", "Local NAT")),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .py_1()
-                                    .child(xrose_core::mesh::format_nat_type(
-                                        nat,
-                                        lang == Language::Zh,
-                                    )),
-                            ),
-                    ),
-                );
-            }
-            let taildrop_total =
-                state.taildrop_waiting + state.taildrop_receiving + state.taildrop_unread;
-            let taildrop_dir = state.taildrop_dir.clone();
-            if taildrop_total > 0 || taildrop_dir.is_some() {
-                let summary = if taildrop_total > 0 {
-                    if self.lang() == Language::Zh {
-                        format!(
-                            "待收 {} · 接收中 {} · 未读 {}",
-                            state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
-                        )
-                    } else {
-                        format!(
-                            "Waiting {} · Receiving {} · Unread {}",
-                            state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
-                        )
-                    }
-                } else {
-                    self.tr("已就绪 · 暂无待收文件", "Ready · No incoming files")
-                        .to_string()
-                };
-                let open_dir_profile = taildrop_dir.clone();
-                let mark_profile_id = profile.id.clone();
-                grid = grid.child(
-                    div().col_span(2).min_w(px(0.)).child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(div().text_xs().text_color(p.muted_fg).child("Taildrop"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .py_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.fg)
-                                            .child(summary),
-                                    )
-                                    .when_some(open_dir_profile, |d, dir| {
-                                        d.child(
-                                            Button::new(SharedString::from(format!(
-                                                "taildrop-open-{}",
-                                                profile.id
-                                            )))
-                                            .compact()
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::FolderOpen)
-                                            .label(self.tr("打开目录", "Open folder"))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                this.service.open_path(&dir);
-                                            })),
-                                        )
-                                    })
-                                    .when(state.taildrop_unread > 0, |d| {
-                                        d.child(
-                                            Button::new(SharedString::from(format!(
-                                                "taildrop-read-{}",
-                                                profile.id
-                                            )))
-                                            .compact()
-                                            .small()
-                                            .ghost()
-                                            .label(self.tr("标为已读", "Mark read"))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                this.service
-                                                    .mesh_mark_taildrop_read(&mark_profile_id);
-                                            })),
-                                        )
-                                    }),
-                            ),
-                    ),
-                );
-            }
+                ),
+                p,
+            ));
         }
-        Some(grid)
+        if let Some(nat) = &state.local_nat_type {
+            let lang = self.lang();
+            secondary_tiles.push(mesh_metric_tile(
+                IconName::Shield,
+                self.tr("本机 NAT", "Local NAT"),
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.fg)
+                    .py_1()
+                    .child(xrose_core::mesh::format_nat_type(nat, lang == Language::Zh)),
+                p,
+            ));
+        }
+        let taildrop_total =
+            state.taildrop_waiting + state.taildrop_receiving + state.taildrop_unread;
+        let taildrop_dir = state.taildrop_dir.clone();
+        if taildrop_total > 0 || taildrop_dir.is_some() {
+            let summary = if taildrop_total > 0 {
+                if self.lang() == Language::Zh {
+                    format!(
+                        "待收 {} · 接收中 {} · 未读 {}",
+                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                    )
+                } else {
+                    format!(
+                        "Waiting {} · Receiving {} · Unread {}",
+                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                    )
+                }
+            } else {
+                self.tr("已就绪 · 暂无待收文件", "Ready · No incoming files")
+                    .to_string()
+            };
+            let open_dir_profile = taildrop_dir.clone();
+            let mark_profile_id = profile.id.clone();
+            let taildrop_actions = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .when_some(open_dir_profile, |d, dir| {
+                    d.child(
+                        Button::new(SharedString::from(format!("taildrop-open-{}", profile.id)))
+                            .compact()
+                            .small()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .label(self.tr("打开目录", "Open folder"))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.service.open_path(&dir);
+                            })),
+                    )
+                })
+                .when(state.taildrop_unread > 0, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!("taildrop-read-{}", profile.id)))
+                            .compact()
+                            .small()
+                            .ghost()
+                            .label(self.tr("标为已读", "Mark read"))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.service.mesh_mark_taildrop_read(&mark_profile_id);
+                            })),
+                    )
+                });
+            secondary_tiles.push(mesh_metric_tile(
+                IconName::Download,
+                SharedString::from("Taildrop"),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.fg)
+                            .child(summary),
+                    )
+                    .child(taildrop_actions),
+                p,
+            ));
+        }
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_w(px(0.))
+            .child(primary_row);
+        if !secondary_tiles.is_empty() {
+            let cols = secondary_tile_columns(secondary_tiles.len(), compact) as u16;
+            container = container.child(
+                div()
+                    .grid()
+                    .grid_cols(cols)
+                    .gap_2()
+                    .w_full()
+                    .min_w(px(0.))
+                    .children(secondary_tiles),
+            );
+        }
+        Some(container)
+    }
+
+    fn toggle_expanded_mesh_peer(&mut self, key: String, cx: &mut Context<Self>) {
+        toggle_peer_accordion(&mut self.expanded_mesh_peer, key);
+        cx.notify();
     }
 
     fn mesh_peers_list(
@@ -1796,6 +1830,8 @@ impl AppView {
         profile_id: &str,
         provider: MeshProvider,
         active: bool,
+        mesh_busy: bool,
+        forward_busy: bool,
         state: &MeshRuntimeView,
         p: &Palette,
         window: &mut Window,
@@ -1821,75 +1857,36 @@ impl AppView {
                     )
                 });
         }
+        let compact = is_compact_mesh_width(window.viewport_size().width);
         let suffixes = self.snapshot.mesh.magic_dns_suffixes();
+        let mono = cx.theme().mono_font_family.clone();
+        let now = std::time::Instant::now();
         let mut members = div().flex().flex_col().gap_2().w_full().min_w(px(0.));
         for peer in peers {
-            let has_address = !peer.addresses.is_empty();
-            let peer_id = format!("mesh-peer-{profile_id}-{}", peer.id);
-            let detail_id = format!("mesh-peer-telemetry-{profile_id}-{}", peer.id);
-            let expanded = self.mesh_expanded.contains(&peer_id);
-            let detail_expanded = self.mesh_expanded.contains(&detail_id);
-            let telemetry_text =
-                format_peer_telemetry(peer, provider, lang, self.hide_ips, &suffixes);
-            let mut badges =
-                super::mesh_sync::badges(peer, provider, lang, p, self.hide_ips, &suffixes);
-            if let Some(probe) =
-                self.mesh_probe_feedback
-                    .for_peer(profile_id, peer, std::time::Instant::now())
-            {
-                let color = if probe.success {
-                    p.ok_text
-                } else {
-                    p.danger_text
-                };
-                let label = if probe.success {
-                    match probe.latency_ms {
-                        Some(ms) => {
-                            format!("{} {ms:.1} ms", tr(lang, "设备延迟", "Device latency"))
-                        }
-                        None => tr(lang, "设备可达", "Device reachable").to_string(),
-                    }
-                } else {
-                    tr(lang, "探测失败", "Probe failed").to_string()
-                };
-                let detail = if self.hide_ips {
-                    label.clone()
-                } else {
-                    probe.detail.clone()
-                };
-                badges = badges.child(
-                    div()
-                        .id(SharedString::from(format!("{peer_id}-probe")))
-                        .child(pill(label, color, color.opacity(SEMANTIC_ALPHA)))
-                        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx)),
-                );
-            }
+            let row_key = format!("{profile_id}:{}", peer.id);
+            let dom_id = format!("mesh-peer-{profile_id}-{}", peer.id);
+            let expanded = self.expanded_mesh_peer.as_deref() == Some(row_key.as_str());
+            let expand_sample = self.expand_motion.sample(
+                &format!("mesh-peer-detail-{row_key}"),
+                expanded,
+                window,
+                cx,
+            );
+            let probe = self.mesh_probe_feedback.for_peer(profile_id, peer, now);
             let mut subnets = peer.subnets.clone();
             if let Some(x) = &peer.xrose {
                 subnets.extend(x.subnets.clone());
             }
             subnets.sort();
             subnets.dedup();
+
             let menu = menus::builder(
                 cx.entity().downgrade(),
                 MenuTarget::MeshPeer(profile_id.to_owned(), peer.id.clone()),
             );
             let hover_bg = p.row_hover();
-            let chevron_progress = telemetry_text
-                .is_some()
-                .then(|| {
-                    self.expand_motion
-                        .sample(&detail_id, detail_expanded, window, cx)
-                        .progress
-                })
-                .unwrap_or(0.0);
-            let detail_id_click = detail_id.clone();
-            let detail_label = if detail_expanded {
-                self.tr("收起链路详情", "Collapse link details")
-            } else {
-                self.tr("展开链路详情", "Expand link details")
-            };
-            let hover_group: SharedString = SharedString::from(format!("hover-{peer_id}"));
+            let chevron_hover = p.neutral_hover();
+            let hover_group: SharedString = SharedString::from(format!("hover-{dom_id}"));
             let can_ssh = active && peer.online && peer.ssh_host(provider, dns_suffix).is_some();
             let can_taildrop = provider == MeshProvider::Tailscale && active && peer.online;
             let can_remote_desktop =
@@ -1918,7 +1915,7 @@ impl AppView {
                 .when(can_ssh, |d| {
                     d.child(
                         icon_button(
-                            SharedString::from(format!("{peer_id}-ssh")),
+                            SharedString::from(format!("{dom_id}-ssh")),
                             IconName::Terminal,
                             ssh_label,
                             cx,
@@ -1938,7 +1935,7 @@ impl AppView {
                 .when(can_taildrop, |d| {
                     d.child(
                         icon_button(
-                            SharedString::from(format!("{peer_id}-taildrop")),
+                            SharedString::from(format!("{dom_id}-taildrop")),
                             IconName::Send,
                             tr(lang, "发送文件 (Taildrop)", "Send files (Taildrop)"),
                             cx,
@@ -1958,7 +1955,7 @@ impl AppView {
                 .when(can_remote_desktop, |d| {
                     d.child(
                         icon_button(
-                            SharedString::from(format!("{peer_id}-desktop")),
+                            SharedString::from(format!("{dom_id}-desktop")),
                             IconName::Monitor,
                             tr(lang, "打开远程桌面", "Open remote desktop"),
                             cx,
@@ -1968,173 +1965,367 @@ impl AppView {
                         })),
                     )
                 });
+
+            let display_name = if self.hide_ips {
+                xrose_core::privacy::mask_magic_dns_name(&peer.name, &suffixes)
+            } else {
+                peer.name.clone()
+            };
+            let conn_badge =
+                super::mesh_sync::peer_connection_badge(peer, lang, self.hide_ips, &suffixes);
+            let os_label = peer_detail::display_os(peer_detail::peer_os(peer)).to_owned();
+            let client_version = peer.client_version.trim();
+            let client_label = (!client_version.is_empty())
+                .then(|| format!("{} {client_version}", provider.label()));
+            let address_summary =
+                peer_detail::peer_primary_address_summary(peer, self.hide_ips, lang);
+
+            let row_tip = if expanded {
+                self.tr(
+                    "点击收起设备详情；右键查看更多操作",
+                    "Click to collapse device details; right-click for more actions",
+                )
+            } else {
+                self.tr(
+                    "点击展开设备详情；右键查看更多操作",
+                    "Click to expand device details; right-click for more actions",
+                )
+            };
+            let chevron_tip = if expanded {
+                self.tr("收起设备详情", "Collapse device details")
+            } else {
+                self.tr("展开设备详情", "Expand device details")
+            };
+            let expand_key = row_key.clone();
+            let chevron_key = row_key.clone();
+
+            let detail_panel = expand_sample.mounted.then(|| {
+                let panel = peer_detail::render_peer_detail_panel(
+                    peer_detail::PeerDetailProps {
+                        profile_id,
+                        peer,
+                        provider,
+                        row_key: &row_key,
+                        subnets: &subnets,
+                        active,
+                        mesh_busy,
+                        forward_busy,
+                        tailremote_installed: self.snapshot.tailremote.installed,
+                        dns_suffix,
+                        magic_dns_suffixes: &suffixes,
+                        probe,
+                        hide_ips: self.hide_ips,
+                        lang,
+                    },
+                    p,
+                    cx,
+                );
+                expand_sample.wrap(
+                    SharedString::from(format!("mesh-peer-detail-reveal-{row_key}")),
+                    panel,
+                )
+            });
+
             members = members.child(
                 div()
-                    .id(SharedString::from(peer_id.clone()))
-                    .group(hover_group)
+                    .id(SharedString::from(format!("mesh-peer-card-{row_key}")))
+                    .group(hover_group.clone())
+                    .relative()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .p_3()
+                    .flex_col()
                     .rounded_lg()
+                    .border_1()
+                    .border_color(p.border.opacity(0.))
                     .bg(p.row_bg())
-                    .hover(move |d| d.bg(hover_bg))
-                    .child(dot(if peer.online { p.success } else { p.muted_fg }))
+                    .overflow_hidden()
+                    .when(!expanded, |d| d.hover(move |s| s.bg(hover_bg)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.fg)
-                                    .when(!expanded, |d| d.truncate())
-                                    .when(expanded, |d| d.whitespace_normal())
-                                    .child(SelectableText::new(
-                                        SharedString::from(format!("{peer_id}-name")),
-                                        if self.hide_ips {
-                                            xrose_core::privacy::mask_magic_dns_name(
-                                                &peer.name, &suffixes,
-                                            )
-                                        } else {
-                                            peer.name.clone()
-                                        },
-                                    )),
-                            )
-                            .child(badges)
-                            .when(!subnets.is_empty(), |d| {
-                                let subnet_text = if self.hide_ips {
-                                    subnets
-                                        .iter()
-                                        .map(|s| xrose_core::privacy::mask_ip_or_cidr(s))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                } else {
-                                    subnets.join(", ")
-                                };
-                                d.child(div().text_xs().text_color(p.muted_fg).child(subnet_text))
-                            })
-                            .when(has_address, |d| {
-                                d.child(div().text_xs().text_color(p.muted_fg).child(
-                                    self.mesh_text(
-                                        peer_id.clone(),
-                                        "",
-                                        peer.addresses.clone(),
-                                        MeshTextKind::Address,
-                                        p,
-                                        window,
-                                        cx,
-                                    ),
-                                ))
-                            })
-                            .when(!has_address, |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted_fg)
-                                        .py_1()
-                                        .min_h(px(26.))
-                                        .child(tr(lang, "暂无 IP 地址", "No IP address")),
-                                )
-                            })
-                            .when_some(
-                                telemetry_text.clone().filter(|_| detail_expanded),
-                                |d, text| {
-                                    d.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.muted_fg)
-                                            .whitespace_normal()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .child(format!("↳ {text}")),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
+                            .id(SharedString::from(dom_id.clone()))
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(quick_actions)
-                            .when_some(peer.latency_ms, |d, ms| {
-                                let rtt_color = super::theme::latency_color_ms(
-                                    p,
-                                    Some(ms.round().max(0.0) as u32),
-                                );
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rtt_color)
-                                        .child(format!("{ms:.1} ms")),
-                                )
+                            .gap_3()
+                            .pl_4()
+                            .pr_3()
+                            .h(px(super::theme::NODE_ROW_HEIGHT))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(row_tip.clone()).build(window, cx)
                             })
-                            .child(pill(
-                                if peer.online {
-                                    tr(lang, "在线", "Online")
-                                } else {
-                                    tr(lang, "离线", "Offline")
-                                },
-                                if peer.online { p.ok_text } else { p.muted_fg },
-                                if peer.online {
-                                    p.ok_text.opacity(0.1)
-                                } else {
-                                    p.panel_alt
-                                },
-                            ))
-                            .child(if telemetry_text.is_some() {
-                                Button::new(SharedString::from(format!("{detail_id}-toggle")))
-                                    .compact()
-                                    .custom(icon_button_style(p, false, cx))
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .icon(
-                                        Icon::new(IconName::ChevronRight)
-                                            .rotate(percentage(0.25 * chevron_progress)),
-                                    )
-                                    .text_color(p.muted_fg)
-                                    .flex_shrink_0()
-                                    .accessibility_label(detail_label.clone())
-                                    .tooltip(detail_label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.mesh_expanded.remove(&detail_id_click) {
-                                            this.mesh_expanded.insert(detail_id_click.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            } else {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_expanded_mesh_peer(expand_key.clone(), cx);
+                            }))
+                            .child(dot(if peer.online { p.success } else { p.muted_fg }))
+                            .child(
                                 div()
-                                    .w(px(26.))
-                                    .h(px(26.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.fg)
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .child(display_name),
+                                            )
+                                            .when_some(peer.xrose.as_ref(), |d, x| {
+                                                d.child(pill(
+                                                    format!("Xrose {}", x.version),
+                                                    p.primary,
+                                                    p.panel,
+                                                ))
+                                            })
+                                            .when(peer.offers_exit, |d| {
+                                                d.child(peer_capability_badge(
+                                                    SharedString::from(format!(
+                                                        "{dom_id}-cap-exit"
+                                                    )),
+                                                    IconName::Globe,
+                                                    tr(lang, "出口节点", "Exit node"),
+                                                    compact,
+                                                    p,
+                                                ))
+                                            })
+                                            .when(!subnets.is_empty(), |d| {
+                                                d.child(peer_capability_badge(
+                                                    SharedString::from(format!(
+                                                        "{dom_id}-cap-subnet"
+                                                    )),
+                                                    IconName::Route,
+                                                    tr(lang, "子网路由", "Subnets"),
+                                                    compact,
+                                                    p,
+                                                ))
+                                            })
+                                            .when(
+                                                provider == MeshProvider::Tailscale
+                                                    && peer.tailscale_ssh,
+                                                |d| {
+                                                    d.child(peer_capability_badge(
+                                                        SharedString::from(format!(
+                                                            "{dom_id}-cap-ssh"
+                                                        )),
+                                                        IconName::Terminal,
+                                                        SharedString::from("Tailscale SSH"),
+                                                        compact,
+                                                        p,
+                                                    ))
+                                                },
+                                            )
+                                            .when(
+                                                peer.xrose
+                                                    .as_ref()
+                                                    .and_then(|x| x.tailremote_port)
+                                                    .is_some(),
+                                                |d| {
+                                                    d.child(peer_capability_badge(
+                                                        SharedString::from(format!(
+                                                            "{dom_id}-cap-rd"
+                                                        )),
+                                                        IconName::Monitor,
+                                                        tr(lang, "远程桌面", "Remote Desktop"),
+                                                        compact,
+                                                        p,
+                                                    ))
+                                                },
+                                            )
+                                            .when_some(probe, |d, probe| {
+                                                let color = if probe.success {
+                                                    p.ok_text
+                                                } else {
+                                                    p.danger_text
+                                                };
+                                                let label = if probe.success {
+                                                    match probe.latency_ms {
+                                                        Some(ms) => format!(
+                                                            "{} {ms:.1} ms",
+                                                            tr(lang, "设备延迟", "Device latency")
+                                                        ),
+                                                        None => {
+                                                            tr(lang, "设备可达", "Device reachable")
+                                                                .to_string()
+                                                        }
+                                                    }
+                                                } else {
+                                                    tr(lang, "探测失败", "Probe failed").to_string()
+                                                };
+                                                let detail = if self.hide_ips {
+                                                    label.clone()
+                                                } else {
+                                                    probe.detail.clone()
+                                                };
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "{dom_id}-probe"
+                                                        )))
+                                                        .flex_shrink_0()
+                                                        .child(pill(
+                                                            label,
+                                                            color,
+                                                            color.opacity(SEMANTIC_ALPHA),
+                                                        ))
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(detail.clone())
+                                                                .build(window, cx)
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(p.muted_fg)
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.))
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .child(address_summary),
+                                            )
+                                            .when(!os_label.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(p.muted_fg.opacity(0.6))
+                                                        .child("·"),
+                                                )
+                                                .child(
+                                                    div().flex_shrink_0().child(os_label.clone()),
+                                                )
+                                            })
+                                            .when_some(client_label, |d, label| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(p.muted_fg.opacity(0.6))
+                                                        .child("·"),
+                                                )
+                                                .child(div().min_w(px(0.)).truncate().child(label))
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("mesh-peer-controls-{row_key}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
                                     .flex_shrink_0()
-                                    .into_any_element()
-                            }),
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(quick_actions)
+                                    .when_some(conn_badge, |d, (path_label, direct)| {
+                                        let color = if direct { p.ok_text } else { p.warn_text };
+                                        d.child(pill(path_label, color, color.opacity(0.1)))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(64.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .child(match peer.latency_ms {
+                                                Some(ms) => {
+                                                    let rtt_color = super::theme::latency_color_ms(
+                                                        p,
+                                                        Some(ms.round().max(0.0) as u32),
+                                                    );
+                                                    div()
+                                                        .text_color(rtt_color)
+                                                        .child(format!("{ms:.1} ms"))
+                                                }
+                                                None => div().text_color(p.muted_fg).child("—"),
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(pill(
+                                                if peer.online {
+                                                    tr(lang, "在线", "Online")
+                                                } else {
+                                                    tr(lang, "离线", "Offline")
+                                                },
+                                                if peer.online { p.ok_text } else { p.muted_fg },
+                                                if peer.online {
+                                                    p.ok_text.opacity(0.1)
+                                                } else {
+                                                    p.panel_alt
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        more_button(
+                                            SharedString::from(format!("{dom_id}-menu")),
+                                            tr(lang, "设备操作", "Device actions"),
+                                            cx,
+                                        )
+                                        .dropdown_menu(menu.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("mesh-peer-chevron-{row_key}")))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(chevron_hover))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(chevron_tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_expanded_mesh_peer(chevron_key.clone(), cx);
+                                    }))
+                                    .text_color(if expanded { p.primary } else { p.muted_fg })
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(14.))
+                                            .rotate(percentage(0.5 * expand_sample.progress)),
+                                    ),
+                            ),
                     )
-                    .child(
-                        more_button(
-                            SharedString::from(format!("{peer_id}-menu")),
-                            tr(lang, "设备操作", "Device actions"),
-                            cx,
-                        )
-                        .dropdown_menu(menu.clone()),
-                    )
+                    .children(detail_panel)
                     .context_menu(menu),
             );
         }
         members
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mesh_card_subsection(
         &self,
         profile: &MeshProfileView,
         provider: MeshProvider,
         active: bool,
-        busy: bool,
+        mesh_busy: bool,
+        forward_busy: bool,
         state: &MeshRuntimeView,
         p: &Palette,
         window: &mut Window,
@@ -2185,38 +2376,12 @@ impl AppView {
                 MeshCardTab::Forwards => self.tr("收起端口转发", "Collapse port forwards"),
             }
         };
-        let add_forward_profile_id = profile.id.clone();
         let right_actions = div()
             .flex()
             .items_center()
             .gap_2()
             .flex_shrink_0()
             .pl_2()
-            .when(!collapsed && active_tab == MeshCardTab::Forwards, |d| {
-                d.child(
-                    Button::new(SharedString::from(format!(
-                        "mesh-card-add-forward-{}",
-                        profile.id
-                    )))
-                    .compact()
-                    .ghost()
-                    .h(px(28.))
-                    .border_1()
-                    .border_color(p.border)
-                    .icon(IconName::Plus)
-                    .label(self.tr("添加转发", "Add forward"))
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_forward_editor(
-                            add_forward_profile_id.clone(),
-                            None,
-                            None,
-                            window,
-                            cx,
-                        );
-                    })),
-                )
-            })
             .child(
                 Button::new(SharedString::from(format!(
                     "mesh-section-toggle-{}",
@@ -2293,10 +2458,20 @@ impl AppView {
         let mut section = div().flex().flex_col().pt_1().child(tabs);
         if section_sample.mounted {
             let content = match active_tab {
-                MeshCardTab::Devices => {
-                    self.mesh_peers_list(&profile.id, provider, active, state, p, window, cx)
+                MeshCardTab::Devices => self.mesh_peers_list(
+                    &profile.id,
+                    provider,
+                    active,
+                    mesh_busy,
+                    forward_busy,
+                    state,
+                    p,
+                    window,
+                    cx,
+                ),
+                MeshCardTab::Forwards => {
+                    self.mesh_profile_forwards(profile, mesh_busy || forward_busy, p, cx)
                 }
-                MeshCardTab::Forwards => self.mesh_profile_forwards(profile, p, cx),
             };
             section = section.child(section_sample.wrap(
                 SharedString::from(format!("mesh-section-reveal-{}", profile.id)),
@@ -2710,9 +2885,17 @@ impl AppView {
             {
                 network = network.child(info_grid);
             }
-            if let Some(subsection) =
-                self.mesh_card_subsection(&profile, provider, active, busy, &state, &p, window, cx)
-            {
+            if let Some(subsection) = self.mesh_card_subsection(
+                &profile,
+                provider,
+                active,
+                busy,
+                forward_busy,
+                &state,
+                &p,
+                window,
+                cx,
+            ) {
                 network = network.child(subsection);
             }
             body = body.child(network);
@@ -2889,52 +3072,30 @@ mod card_tab_tests {
     }
 
     #[test]
-    fn telemetry_formatting_and_privacy_masking() {
+    fn peer_accordion_is_single_open_and_badges_respect_privacy() {
         use super::super::mesh_sync::peer_connection_badge;
-        use super::format_peer_telemetry;
-        use xrose_core::mesh::{MeshPeer, MeshProvider};
+        use super::toggle_peer_accordion;
+        use xrose_core::mesh::MeshPeer;
         use xrose_core::settings::Language;
+
+        let mut expanded = None;
+        toggle_peer_accordion(&mut expanded, "net-1:p1".into());
+        assert_eq!(expanded.as_deref(), Some("net-1:p1"));
+        toggle_peer_accordion(&mut expanded, "net-1:p2".into());
+        assert_eq!(expanded.as_deref(), Some("net-1:p2"));
+        toggle_peer_accordion(&mut expanded, "net-1:p2".into());
+        assert_eq!(expanded, None);
 
         let direct_peer = MeshPeer {
             id: "p1".into(),
             connection: Some("direct".into()),
             tunnel_proto: Some("udp".into()),
-            endpoint: Some("203.0.113.18:41641".into()),
-            nat_type: Some("port_restricted".into()),
-            loss_rate: Some(0.015),
-            tx_bytes: Some(1536),
-            rx_bytes: Some(4096),
-            can_receive_files: true,
             ..Default::default()
         };
         assert_eq!(
             peer_connection_badge(&direct_peer, Language::Zh, false, &[]),
             Some(("直连 · UDP".into(), true))
         );
-        let clear_summary = format_peer_telemetry(
-            &direct_peer,
-            MeshProvider::Tailscale,
-            Language::Zh,
-            false,
-            &[],
-        )
-        .unwrap();
-        assert!(clear_summary.contains("203.0.113.18:41641"));
-        assert!(clear_summary.contains("NAT 端口受限锥型"));
-        assert!(clear_summary.contains("丢包 1.5%"));
-        assert!(clear_summary.contains("支持 Taildrop"));
-
-        let masked_summary = format_peer_telemetry(
-            &direct_peer,
-            MeshProvider::Tailscale,
-            Language::En,
-            true,
-            &[],
-        )
-        .unwrap();
-        assert!(masked_summary.contains("203.*.*.*:41641"));
-        assert!(!masked_summary.contains("203.0.113.18"));
-        assert!(masked_summary.contains("Taildrop ready"));
 
         let relay_peer = MeshPeer {
             id: "p2".into(),
@@ -2947,6 +3108,24 @@ mod card_tab_tests {
             peer_connection_badge(&relay_peer, Language::Zh, true, &[]),
             Some(("中继 · hkg".into(), false))
         );
+    }
+
+    #[test]
+    fn compact_mesh_width_and_secondary_tile_columns_adapt_cleanly() {
+        use super::{is_compact_mesh_width, secondary_tile_columns};
+        use crate::ui::theme::HEADER_COMPACT_WINDOW_WIDTH;
+        use gpui_kit::px;
+
+        assert!(is_compact_mesh_width(px(HEADER_COMPACT_WINDOW_WIDTH - 1.)));
+        assert!(!is_compact_mesh_width(px(HEADER_COMPACT_WINDOW_WIDTH)));
+
+        assert_eq!(secondary_tile_columns(0, false), 0);
+        assert_eq!(secondary_tile_columns(1, false), 1);
+        assert_eq!(secondary_tile_columns(2, false), 2);
+        assert_eq!(secondary_tile_columns(3, false), 3);
+        assert_eq!(secondary_tile_columns(4, false), 3);
+        assert_eq!(secondary_tile_columns(2, true), 1);
+        assert_eq!(secondary_tile_columns(3, true), 1);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub use easytier_options::{
     derive_x25519_public_key, generate_x25519_private_key, validate_x25519_public_key,
 };
 mod forwards;
+pub(crate) mod http_rewrite;
 pub mod ipc;
 pub mod platform;
 mod service_gateway;
@@ -564,12 +565,171 @@ impl MeshProfile {
     }
 }
 
+/// One HTTP header mutation (`value: Some` sets/replaces, `None` removes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHeaderEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Optional HTTP/1.1 reverse-proxy and header-rewriting rules for TCP forwarding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpRewrite {
+    pub upstream_tls: bool,
+    pub tls_insecure: bool,
+    pub host: String,
+    pub rewrite_origin: bool,
+    pub isolate_cookies: bool,
+    pub request_headers: Vec<HttpHeaderEntry>,
+    pub response_headers: Vec<HttpHeaderEntry>,
+}
+
+fn is_valid_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn is_disallowed_framing_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-length" | "transfer-encoding" | "te" | "trailer"
+    )
+}
+
+impl HttpRewrite {
+    pub fn validate(&self) -> Result<()> {
+        let host = self.host.trim();
+        if host.len() > 255
+            || host.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+            })
+        {
+            return Err(Error::config("HTTP 重写 Host 格式无效"));
+        }
+        if self.request_headers.len() > 32 || self.response_headers.len() > 32 {
+            return Err(Error::config(
+                "自定义 HTTP 请求头或响应头数量过多（最多 32 条）",
+            ));
+        }
+        for entry in self.request_headers.iter().chain(&self.response_headers) {
+            let name = entry.name.trim();
+            if !is_valid_http_token(name) {
+                return Err(Error::config(format!("HTTP Header 名称无效：{name}")));
+            }
+            if is_disallowed_framing_header(name) {
+                return Err(Error::config(format!("不允许覆盖 HTTP 传输帧头：{name}")));
+            }
+            if let Some(value) = &entry.value {
+                if value.len() > 4096 || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                    return Err(Error::config(format!(
+                        "HTTP Header 值无效或包含非法换行符：{name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn parse_headers_text(raw: &str) -> Result<Vec<HttpHeaderEntry>> {
+        let mut out = Vec::new();
+        for raw_line in raw.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('-') {
+                let name = rest.trim();
+                if name.is_empty() {
+                    return Err(Error::config("移除 Header 格式应为：-Header-Name"));
+                }
+                out.push(HttpHeaderEntry {
+                    name: name.to_owned(),
+                    value: None,
+                });
+            } else {
+                let Some((name, val)) = line.split_once(':') else {
+                    return Err(Error::config(
+                        "HTTP Header 格式应为「Name: Value」或「-Name」",
+                    ));
+                };
+                out.push(HttpHeaderEntry {
+                    name: name.trim().to_owned(),
+                    value: Some(val.trim().to_owned()),
+                });
+            }
+        }
+        let check = Self {
+            request_headers: out.clone(),
+            ..Default::default()
+        };
+        check.validate()?;
+        Ok(out)
+    }
+
+    pub fn format_headers_text(entries: &[HttpHeaderEntry]) -> String {
+        entries
+            .iter()
+            .map(|entry| match &entry.value {
+                Some(val) => format!("{}: {val}", entry.name.trim()),
+                None => format!("-{}", entry.name.trim()),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn effective_host(&self, target: std::net::SocketAddr) -> String {
+        let trimmed = self.host.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        let default_port = if self.upstream_tls { 443 } else { 80 };
+        if target.port() == default_port {
+            match target.ip() {
+                std::net::IpAddr::V4(v4) => v4.to_string(),
+                std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+            }
+        } else {
+            target.to_string()
+        }
+    }
+
+    pub fn sni_host(&self, target: std::net::SocketAddr) -> String {
+        let host = self.effective_host(target);
+        if let Some(rest) = host.strip_prefix('[') {
+            if let Some((ip, _)) = rest.split_once(']') {
+                return ip.to_owned();
+            }
+        }
+        if let Some((name, port)) = host.rsplit_once(':')
+            && !name.is_empty()
+            && !name.contains(':')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return name.to_owned();
+        }
+        host
+    }
+
+    pub fn effective_origin(&self, target: std::net::SocketAddr) -> String {
+        let scheme = if self.upstream_tls { "https" } else { "http" };
+        format!("{scheme}://{}", self.effective_host(target))
+    }
+}
+
 /// A port on this device's mesh address forwards to a host-reachable service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceForward {
     pub protocol: ForwardProtocol,
     pub port: u16,
     pub target: std::net::SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpRewrite>,
 }
 impl ServiceForward {
     pub fn validate(&self) -> Result<()> {
@@ -577,6 +737,7 @@ impl ServiceForward {
             protocol: self.protocol,
             listen: ([127, 0, 0, 1], self.port).into(),
             target: self.target,
+            http: self.http.clone(),
         }
         .validate()?;
         if self.port == sync::PORT {
@@ -597,6 +758,8 @@ pub struct PortForward {
     pub protocol: ForwardProtocol,
     pub listen: std::net::SocketAddr,
     pub target: std::net::SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpRewrite>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -622,6 +785,12 @@ impl PortForward {
         {
             return Err(Error::config("转发端口必须大于 0，目标必须是有效单播 IP"));
         }
+        if let Some(http) = &self.http {
+            if self.protocol != ForwardProtocol::Tcp {
+                return Err(Error::config("HTTP 重写仅支持 TCP 协议"));
+            }
+            http.validate()?;
+        }
         Ok(())
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -645,6 +814,7 @@ impl PortForward {
             target: target
                 .parse()
                 .map_err(|_| Error::config("转发目标地址无效"))?,
+            http: None,
         };
         result.validate()?;
         Ok(result)
@@ -1100,6 +1270,7 @@ mod tests {
                 protocol: ForwardProtocol::Udp,
                 port: 53,
                 target: "127.0.0.1:5353".parse().unwrap(),
+                http: None,
             }],
             ..Default::default()
         };
@@ -1176,6 +1347,7 @@ mod tests {
             protocol: ForwardProtocol::Tcp,
             port: 18080,
             target: "127.0.0.1:8080".parse().unwrap(),
+            http: None,
         };
         profile.service_forwards = vec![
             tcp.clone(),
@@ -1192,6 +1364,7 @@ mod tests {
             protocol: ForwardProtocol::Tcp,
             listen: "0.0.0.0:18080".parse().unwrap(),
             target: tcp.target,
+            http: None,
         }];
         assert!(profile.validate().is_err());
         for target in [
@@ -1605,5 +1778,83 @@ mod tests {
             ..Default::default()
         };
         assert!(ts_v6.validate().is_err());
+    }
+
+    #[test]
+    fn http_rewrite_validation_headers_and_host_resolution() {
+        use super::*;
+
+        let target: std::net::SocketAddr = "192.0.2.10:8443".parse().unwrap();
+        let default_https: std::net::SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let ipv6_http: std::net::SocketAddr = "[fd00::10]:80".parse().unwrap();
+
+        let rewrite = HttpRewrite {
+            upstream_tls: true,
+            tls_insecure: true,
+            host: "app.internal:8443".into(),
+            rewrite_origin: true,
+            isolate_cookies: true,
+            request_headers: HttpRewrite::parse_headers_text(
+                "# comment\nX-Forwarded-Proto: https\n-X-Remove-Me",
+            )
+            .unwrap(),
+            response_headers: HttpRewrite::parse_headers_text("X-Frame-Options: SAMEORIGIN")
+                .unwrap(),
+        };
+        assert!(rewrite.validate().is_ok());
+        assert_eq!(rewrite.effective_host(target), "app.internal:8443");
+        assert_eq!(rewrite.sni_host(target), "app.internal");
+        assert_eq!(
+            rewrite.effective_origin(target),
+            "https://app.internal:8443"
+        );
+        assert_eq!(
+            HttpRewrite::format_headers_text(&rewrite.request_headers),
+            "X-Forwarded-Proto: https\n-X-Remove-Me"
+        );
+
+        let fallback = HttpRewrite {
+            upstream_tls: true,
+            ..Default::default()
+        };
+        assert_eq!(fallback.effective_host(default_https), "192.0.2.10");
+        assert_eq!(
+            fallback.effective_origin(default_https),
+            "https://192.0.2.10"
+        );
+
+        let fallback_v6 = HttpRewrite::default();
+        assert_eq!(fallback_v6.effective_host(ipv6_http), "[fd00::10]");
+        assert_eq!(fallback_v6.sni_host(ipv6_http), "fd00::10");
+
+        // UDP cannot attach HttpRewrite.
+        let udp_invalid = PortForward {
+            protocol: ForwardProtocol::Udp,
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            target,
+            http: Some(rewrite.clone()),
+        };
+        assert!(udp_invalid.validate().is_err());
+
+        // Reject CRLF and framing headers.
+        assert!(HttpRewrite::parse_headers_text("X-Test: a\nb").is_err());
+        assert!(HttpRewrite::parse_headers_text("Content-Length: 10").is_err());
+        assert!(HttpRewrite::parse_headers_text("Transfer-Encoding: chunked").is_err());
+        assert!(HttpRewrite::parse_headers_text("Invalid Name: x").is_err());
+
+        let bad_host = HttpRewrite {
+            host: "bad/path".into(),
+            ..Default::default()
+        };
+        assert!(bad_host.validate().is_err());
+
+        // Legacy JSON without `http` deserializes cleanly.
+        let legacy = serde_json::json!({
+            "protocol": "tcp",
+            "listen": "127.0.0.1:8080",
+            "target": "192.0.2.10:80"
+        });
+        let decoded: PortForward = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.http, None);
     }
 }

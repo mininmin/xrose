@@ -25,7 +25,7 @@ struct Proxy {
 struct Listener {
     protocol: ForwardProtocol,
     listen: SocketAddr,
-    target: watch::Sender<SocketAddr>,
+    target: watch::Sender<(SocketAddr, Option<super::HttpRewrite>)>,
     task: AbortOnDropHandle<()>,
 }
 impl Forwards {
@@ -87,7 +87,7 @@ impl Forwards {
                 }
             }
             let bind_error = |_| Error::other("无法监听转发端口，请检查监听地址、权限及端口占用");
-            let (target, rx) = watch::channel(rule.target);
+            let (target, rx) = watch::channel((rule.target, rule.http.clone()));
             let proxy = self.proxy.clone();
             let task = match rule.protocol {
                 ForwardProtocol::Tcp => {
@@ -96,6 +96,19 @@ impl Forwards {
                 }
                 ForwardProtocol::Udp => {
                     let socket = UdpSocket::bind(rule.listen).await.map_err(bind_error)?;
+                    let rx = {
+                        let (udp_tx, udp_rx) = watch::channel(rule.target);
+                        tokio::spawn(async move {
+                            let mut src = rx;
+                            while src.changed().await.is_ok() {
+                                let addr = src.borrow().0;
+                                if udp_tx.send(addr).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        udp_rx
+                    };
                     tokio::spawn(udp(socket, proxy, rx))
                 }
             };
@@ -112,11 +125,12 @@ impl Forwards {
                 .iter()
                 .find(|r| r.protocol == old.protocol && r.listen == old.listen)
             {
+                let next = (rule.target, rule.http.clone());
                 old.target.send_if_modified(|t| {
-                    if *t == rule.target {
+                    if *t == next {
                         return false;
                     }
-                    *t = rule.target;
+                    *t = next;
                     true
                 });
             } else {
@@ -157,18 +171,32 @@ impl Proxy {
             .ok()
     }
 }
-async fn tcp(socket: TcpListener, proxy: Arc<Proxy>, target: watch::Receiver<SocketAddr>) {
+async fn tcp(
+    socket: TcpListener,
+    proxy: Arc<Proxy>,
+    target: watch::Receiver<(SocketAddr, Option<super::HttpRewrite>)>,
+) {
+    let listen = socket.local_addr().ok();
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
             result = socket.accept(), if clients.len() < MAX_CLIENTS => {
-                let Ok((mut client, _)) = result else { break; };
+                let Ok((client, _)) = result else { break; };
                 let proxy = proxy.clone();
-                let target = *target.borrow();
+                let (target, http) = target.borrow().clone();
                 clients.spawn(async move {
-                    if let Ok(Some(mut remote)) = tokio::time::timeout(CONNECT_TIMEOUT, proxy.connect(target)).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                    if let Ok(Some(remote)) = tokio::time::timeout(CONNECT_TIMEOUT, proxy.connect(target)).await {
+                        if let Some(rewrite) = http {
+                            let scope = match listen {
+                                Some(addr) => format!("fwd:{addr}->{target}"),
+                                None => format!("fwd:{target}"),
+                            };
+                            let _ = super::http_rewrite::proxy_http_tcp(client, remote, target, &rewrite, &scope).await;
+                        } else {
+                            let (mut client, mut remote) = (client, remote);
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                        }
                     }
                 });
             }
@@ -285,6 +313,7 @@ mod tests {
                 protocol: ForwardProtocol::Tcp,
                 listen,
                 target,
+                http: None,
             };
             let mut forwards = Forwards::direct();
             forwards.apply(&[rule.clone()]).await.unwrap();
@@ -346,11 +375,13 @@ mod tests {
                     protocol: ForwardProtocol::Tcp,
                     listen,
                     target: tcp_address,
+                    http: None,
                 },
                 PortForward {
                     protocol: ForwardProtocol::Udp,
                     listen,
                     target: udp_address,
+                    http: None,
                 },
             ];
             forwards.apply(&rules).await.unwrap();
@@ -375,5 +406,94 @@ mod tests {
         })
         .await
         .expect("local service fixture timed out");
+    }
+
+    #[tokio::test]
+    async fn live_tcp_forward_applies_and_hot_updates_http_rewrite() {
+        use crate::mesh::{HttpHeaderEntry, HttpRewrite};
+        use tokio::io::BufReader;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = server.local_addr().unwrap();
+            let srv = AbortOnDropHandle::new(tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                for expected_host in ["first.internal", "second.internal"] {
+                    let (mut sock, _) = server.accept().await.unwrap();
+                    let mut reader = BufReader::new(&mut sock);
+                    let mut lines = String::new();
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await.unwrap();
+                        lines.push_str(&line);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    assert!(lines.contains(&format!("Host: {expected_host}\r\n")));
+                    assert!(lines.contains(&format!("Origin: http://{expected_host}\r\n")));
+                    reader
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .unwrap();
+                }
+            }));
+
+            let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen = reserve.local_addr().unwrap();
+            drop(reserve);
+
+            let mut forwards = Forwards::direct();
+            let mut rule = PortForward {
+                protocol: ForwardProtocol::Tcp,
+                listen,
+                target,
+                http: Some(HttpRewrite {
+                    host: "first.internal".into(),
+                    rewrite_origin: true,
+                    response_headers: vec![HttpHeaderEntry {
+                        name: "X-Live".into(),
+                        value: Some("v1".into()),
+                    }],
+                    ..Default::default()
+                }),
+            };
+            forwards.apply(std::slice::from_ref(&rule)).await.unwrap();
+
+            let mut c1 = TcpStream::connect(listen).await.unwrap();
+            c1.write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: {listen}\r\nOrigin: http://{listen}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut r1 = String::new();
+            c1.read_to_string(&mut r1).await.unwrap();
+            assert!(r1.contains("X-Live: v1\r\n"));
+
+            rule.http.as_mut().unwrap().host = "second.internal".into();
+            rule.http.as_mut().unwrap().response_headers[0].value = Some("v2".into());
+            forwards.apply(std::slice::from_ref(&rule)).await.unwrap();
+
+            let mut c2 = TcpStream::connect(listen).await.unwrap();
+            c2.write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: {listen}\r\nOrigin: http://{listen}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut r2 = String::new();
+            c2.read_to_string(&mut r2).await.unwrap();
+            assert!(r2.contains("X-Live: v2\r\n"));
+
+            srv.await.unwrap();
+        })
+        .await
+        .expect("http forward hot-update timed out");
     }
 }

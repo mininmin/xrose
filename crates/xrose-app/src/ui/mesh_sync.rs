@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::component::WindowExt;
 use std::collections::BTreeSet;
 use xrose_core::mesh::{
-    MeshPeer, MeshProvider,
+    MeshPeer,
     sync::{
         ShareMode,
         data::{Category, Difference},
@@ -113,80 +113,6 @@ pub(super) fn peer_connection_badge(
         }
         _ => None,
     }
-}
-
-pub(super) fn badges(
-    peer: &MeshPeer,
-    provider: MeshProvider,
-    lang: Language,
-    p: &Palette,
-    hide_ips: bool,
-    suffixes: &[&str],
-) -> Div {
-    let mut row = div().flex().flex_wrap().items_center().gap_1();
-    let version = peer.client_version.trim();
-    let client = if version.is_empty() {
-        format!(
-            "{} · {}",
-            provider.label(),
-            tr(lang, "版本未知", "Version unknown")
-        )
-    } else {
-        format!("{} {}", provider.label(), version)
-    };
-    row = row.child(pill(client, p.muted_fg, p.panel_alt));
-    let mut os = peer.os.as_str();
-    if let Some(x) = &peer.xrose {
-        row = row.child(pill(format!("Xrose {}", x.version), p.primary, p.panel_alt));
-        if os.is_empty() {
-            os = &x.os;
-        }
-    }
-    if !os.is_empty() {
-        let display = match os {
-            "macos" | "darwin" => "macOS",
-            "ios" => "iOS",
-            "windows" => "Windows",
-            "linux" => "Linux",
-            "android" => "Android",
-            other => other,
-        };
-        row = row.child(pill(display.to_string(), p.muted_fg, p.panel_alt));
-    }
-    if peer.offers_exit {
-        row = row.child(pill(
-            tr(lang, "出口节点", "Exit node"),
-            p.info,
-            p.info.opacity(0.1),
-        ));
-    }
-    if !peer.subnets.is_empty() || peer.xrose.as_ref().is_some_and(|x| !x.subnets.is_empty()) {
-        row = row.child(pill(
-            tr(lang, "子网路由", "Subnets"),
-            p.info,
-            p.info.opacity(0.1),
-        ));
-    }
-    if provider == MeshProvider::Tailscale && peer.tailscale_ssh {
-        row = row.child(pill("Tailscale SSH", p.info, p.info.opacity(0.1)));
-    }
-    if peer
-        .xrose
-        .as_ref()
-        .and_then(|x| x.tailremote_port)
-        .is_some()
-    {
-        row = row.child(pill(
-            tr(lang, "远程桌面", "Remote Desktop"),
-            p.info,
-            p.info.opacity(0.1),
-        ));
-    }
-    if let Some((path_label, direct)) = peer_connection_badge(peer, lang, hide_ips, suffixes) {
-        let color = if direct { p.ok_text } else { p.warn_text };
-        row = row.child(pill(path_label, color, color.opacity(0.1)));
-    }
-    row
 }
 impl AppView {
     pub(super) fn open_mesh_receive_dialog(

@@ -1,13 +1,16 @@
 //! Profile-scoped port forwarding overview and single-rule editor.
 use super::*;
 use crate::ui::{text_input, theme::CONTROL_HEIGHT};
-use xrose_core::mesh::{ForwardProtocol, ForwardRule, PortForward, ServiceForward};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::switch::Switch;
+use xrose_core::mesh::{ForwardProtocol, ForwardRule, HttpRewrite, PortForward, ServiceForward};
 
 fn local_rule(rule: &ServiceForward) -> PortForward {
     PortForward {
         protocol: rule.protocol,
         listen: ([127, 0, 0, 1], rule.port).into(),
         target: rule.target,
+        http: rule.http.clone(),
     }
 }
 fn service_rule(rule: &PortForward) -> ServiceForward {
@@ -15,7 +18,39 @@ fn service_rule(rule: &PortForward) -> ServiceForward {
         protocol: rule.protocol,
         port: rule.listen.port(),
         target: rule.target,
+        http: rule.http.clone(),
     }
+}
+
+fn http_rewrite_summary(http: &HttpRewrite, hide_host: bool, lang: Language) -> String {
+    let mut parts = Vec::new();
+    if http.upstream_tls {
+        parts.push("HTTPS".to_owned());
+        if http.tls_insecure {
+            parts.push(tr(lang, "跳过校验", "Skip TLS verify").to_string());
+        }
+    } else {
+        parts.push("HTTP".to_owned());
+    }
+    let host = http.host.trim();
+    if !host.is_empty() {
+        parts.push(format!("Host: {}", if hide_host { "•••" } else { host }));
+    }
+    if http.rewrite_origin {
+        parts.push("Origin".to_owned());
+    }
+    if http.isolate_cookies {
+        parts.push("Cookie".to_owned());
+    }
+    let custom_count = http.request_headers.len() + http.response_headers.len();
+    if custom_count > 0 {
+        parts.push(if lang == Language::En {
+            format!("{custom_count} headers")
+        } else {
+            format!("{custom_count} 项 Header")
+        });
+    }
+    parts.join(" · ")
 }
 
 pub(in crate::ui) struct ForwardEditor {
@@ -27,6 +62,14 @@ pub(in crate::ui) struct ForwardEditor {
     protocol: ForwardProtocol,
     listen: Entity<InputState>,
     target: Entity<InputState>,
+    http_enabled: bool,
+    upstream_tls: bool,
+    tls_insecure: bool,
+    http_host: Entity<InputState>,
+    rewrite_origin: bool,
+    isolate_cookies: bool,
+    req_headers: Entity<TextareaState>,
+    resp_headers: Entity<TextareaState>,
     error: Option<String>,
 }
 
@@ -34,9 +77,28 @@ impl AppView {
     pub(super) fn mesh_profile_forwards(
         &self,
         profile: &MeshProfileView,
+        busy: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let add_profile_id = profile.id.clone();
+        let add_row = Button::new(SharedString::from(format!(
+            "mesh-card-add-forward-{}",
+            profile.id
+        )))
+        .compact()
+        .ghost()
+        .w_full()
+        .h(px(CONTROL_HEIGHT))
+        .justify_center()
+        .border_1()
+        .border_color(p.border)
+        .icon(IconName::Plus)
+        .label(self.tr("添加转发", "Add forward"))
+        .disabled(busy)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_forward_editor(add_profile_id.clone(), None, None, window, cx);
+        }));
         let rules: Vec<(bool, PortForward)> = profile
             .port_forwards
             .iter()
@@ -50,10 +112,16 @@ impl AppView {
             )
             .collect();
         if rules.is_empty() {
-            return div().py_2().text_xs().text_color(p.muted_fg).child(self.tr(
-                "当前网络暂无端口转发规则，可转发至组网设备或向组网共享本机服务。",
-                "No port forwarding rules for this network. Forward to mesh devices or share host services.",
-            ));
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .child(div().py_2().text_xs().text_color(p.muted_fg).child(self.tr(
+                    "当前网络暂无端口转发规则，可转发至组网设备或向组网共享本机服务。",
+                    "No port forwarding rules for this network. Forward to mesh devices or share host services.",
+                )))
+                .child(add_row);
         }
         let mut list = div().flex().flex_col();
         for (index, (service, rule)) in rules.into_iter().enumerate() {
@@ -104,6 +172,10 @@ impl AppView {
             } else {
                 endpoint(rule.listen)
             };
+            let rewrite_summary = rule
+                .http
+                .as_ref()
+                .map(|http| http_rewrite_summary(http, self.hide_ips, self.lang()));
             list = list.child(
                 div()
                     .id(SharedString::from(id.clone()))
@@ -114,11 +186,30 @@ impl AppView {
                     .py_1p5()
                     .child(
                         div()
-                            .w(px(46.))
+                            .w(px(56.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .child(pill(rule.protocol.key().to_uppercase(), p.fg, p.panel_alt)),
+                            .child({
+                                let (label, fg, bg) = if let Some(http) = &rule.http {
+                                    (
+                                        SharedString::from(if http.upstream_tls {
+                                            "HTTPS"
+                                        } else {
+                                            "HTTP"
+                                        }),
+                                        p.primary,
+                                        p.accent,
+                                    )
+                                } else {
+                                    (
+                                        SharedString::from(rule.protocol.key().to_uppercase()),
+                                        p.fg,
+                                        p.panel_alt,
+                                    )
+                                };
+                                pill(label, fg, bg)
+                            }),
                     )
                     .child(
                         div()
@@ -167,7 +258,24 @@ impl AppView {
                             .whitespace_normal()
                             .child(endpoint(rule.target)),
                     )
-                    .child(div().flex_1().min_w(px(0.)))
+                    .child(if let Some(summary) = rewrite_summary {
+                        div()
+                            .id(SharedString::from(format!("{id}-rewrite")))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.muted_fg)
+                            .child(summary.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(summary.clone()).build(window, cx)
+                            })
+                            .into_any_element()
+                    } else {
+                        div().flex_1().min_w(px(0.)).into_any_element()
+                    })
                     .child(
                         more_button(
                             SharedString::from(format!("{id}-menu")),
@@ -179,7 +287,13 @@ impl AppView {
                     .context_menu(menu),
             );
         }
-        list
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(list)
+            .child(add_row)
     }
 
     pub(in crate::ui) fn open_forward_editor(
@@ -219,6 +333,48 @@ impl AppView {
             };
             target.update(cx, |input, cx| input.set_value(endpoint, window, cx));
         }
+        let existing_http = original.as_ref().and_then(|r| r.http.as_ref());
+        let http_enabled = existing_http.is_some();
+        let upstream_tls = existing_http.is_some_and(|h| h.upstream_tls);
+        let tls_insecure = existing_http.is_some_and(|h| h.tls_insecure);
+        let rewrite_origin = existing_http.map_or(true, |h| h.rewrite_origin);
+        let isolate_cookies = existing_http.is_some_and(|h| h.isolate_cookies);
+        let http_host = text_input(
+            window,
+            cx,
+            &self.tr(
+                "留空使用目标地址，如 app.internal",
+                "Leave blank for target, e.g. app.internal",
+            ),
+        );
+        if let Some(http) = existing_http
+            && !http.host.is_empty()
+        {
+            http_host.update(cx, |input, cx| {
+                input.set_value(http.host.clone(), window, cx)
+            });
+        }
+        let req_text = existing_http
+            .map(|h| HttpRewrite::format_headers_text(&h.request_headers))
+            .unwrap_or_default();
+        let resp_text = existing_http
+            .map(|h| HttpRewrite::format_headers_text(&h.response_headers))
+            .unwrap_or_default();
+        let req_headers = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).rows(3);
+            if !req_text.is_empty() {
+                state.set_value(req_text, window, cx);
+            }
+            state
+        });
+        let resp_headers = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).rows(3);
+            if !resp_text.is_empty() {
+                state.set_value(resp_text, window, cx);
+            }
+            state
+        });
+
         let protocol = original
             .as_ref()
             .map_or(ForwardProtocol::Tcp, |r| r.protocol);
@@ -231,6 +387,14 @@ impl AppView {
             protocol,
             listen,
             target,
+            http_enabled,
+            upstream_tls,
+            tls_insecure,
+            http_host,
+            rewrite_origin,
+            isolate_cookies,
+            req_headers,
+            resp_headers,
             error: None,
         });
         let view = cx.entity().downgrade();
@@ -302,6 +466,7 @@ impl AppView {
                 edit.protocol = if *index == 0 {
                     ForwardProtocol::Tcp
                 } else {
+                    edit.http_enabled = false;
                     ForwardProtocol::Udp
                 };
                 cx.notify();
@@ -411,7 +576,132 @@ impl AppView {
                 },
                 &editor.target,
                 FieldWidth::Medium,
-            ));
+            ))
+            .when(editor.protocol == ForwardProtocol::Tcp, |d| {
+                d.child(dialog_control_row(
+                    &p,
+                    self.tr("HTTP 重写", "HTTP rewrite"),
+                    self.tr(
+                        "按 HTTP/1.1 规则改写请求与响应头后转发至 HTTP 或 HTTPS 服务",
+                        "Rewrite HTTP/1.1 request and response headers before forwarding to HTTP or HTTPS",
+                    ),
+                    Switch::new("forward-http-enabled")
+                        .checked(editor.http_enabled)
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            if let Some(edit) = &mut this.forward_editor {
+                                edit.http_enabled = *checked;
+                                edit.error = None;
+                                cx.notify();
+                            }
+                        })),
+                ))
+            })
+            .when(
+                editor.protocol == ForwardProtocol::Tcp && editor.http_enabled,
+                |d| {
+                    let mono = cx.theme().mono_font_family.clone();
+                    d.child(divider(&p))
+                        .child(dialog_control_row(
+                            &p,
+                            self.tr("上游使用 HTTPS", "Upstream HTTPS"),
+                            "",
+                            Switch::new("forward-http-tls")
+                                .checked(editor.upstream_tls)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    if let Some(edit) = &mut this.forward_editor {
+                                        edit.upstream_tls = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        ))
+                        .when(editor.upstream_tls, |d| {
+                            d.child(dialog_control_row(
+                                &p,
+                                self.tr("跳过证书校验", "Skip TLS verify"),
+                                self.tr(
+                                    "适用于自签名证书的局域网或组网 HTTPS 服务",
+                                    "For self-signed HTTPS certificates on LAN or mesh hosts",
+                                ),
+                                Switch::new("forward-http-tls-insecure")
+                                    .checked(editor.tls_insecure)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        if let Some(edit) = &mut this.forward_editor {
+                                            edit.tls_insecure = *checked;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ))
+                        })
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("重写 Host", "Rewrite Host"),
+                            self.tr(
+                                "同时用作 HTTPS SNI（可带端口，如 app.internal:8443）",
+                                "Also used as HTTPS SNI (optional port, e.g. app.internal:8443)",
+                            ),
+                            &editor.http_host,
+                            FieldWidth::Medium,
+                        ))
+                        .child(dialog_control_row(
+                            &p,
+                            self.tr("同步 Origin / Referer", "Sync Origin / Referer"),
+                            self.tr(
+                                "同源请求自动同步 Origin、Referer 与 3xx Location 跳转",
+                                "Synchronize same-origin Origin, Referer, and 3xx Location redirects",
+                            ),
+                            Switch::new("forward-http-origin")
+                                .checked(editor.rewrite_origin)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    if let Some(edit) = &mut this.forward_editor {
+                                        edit.rewrite_origin = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        ))
+                        .child(dialog_control_row(
+                            &p,
+                            self.tr("隔离 Cookie", "Isolate cookies"),
+                            self.tr(
+                                "在 127.0.0.1 不同端口转发多个 Web 服务时隔离登录态",
+                                "Keep session cookies separated across multiple localhost ports",
+                            ),
+                            Switch::new("forward-http-cookie")
+                                .checked(editor.isolate_cookies)
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    if let Some(edit) = &mut this.forward_editor {
+                                        edit.isolate_cookies = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        ))
+                        .child(dialog_form_row(
+                            &p,
+                            self.tr("自定义请求头", "Request headers"),
+                            self.tr(
+                                "每行一条：Header: Value 设置或覆盖，-Header 移除",
+                                "One per line: Header: Value to set, -Header to remove",
+                            ),
+                            div()
+                                .w_full()
+                                .font_family(mono.clone())
+                                .child(Textarea::new(&editor.req_headers).h(px(76.))),
+                            RowWidth::Full,
+                        ))
+                        .child(dialog_form_row(
+                            &p,
+                            self.tr("自定义响应头", "Response headers"),
+                            self.tr(
+                                "每行一条：Header: Value 设置或覆盖，-Header 移除",
+                                "One per line: Header: Value to set, -Header to remove",
+                            ),
+                            div()
+                                .w_full()
+                                .font_family(mono)
+                                .child(Textarea::new(&editor.resp_headers).h(px(76.))),
+                            RowWidth::Full,
+                        ))
+                },
+            );
         let actions = div()
             .flex()
             .justify_end()
@@ -442,7 +732,29 @@ impl AppView {
                                 listen.trim().to_owned()
                             },
                             target.trim()
-                        ));
+                        ))
+                        .and_then(|mut rule| {
+                            if editor.protocol == ForwardProtocol::Tcp && editor.http_enabled {
+                                let request_headers = HttpRewrite::parse_headers_text(
+                                    &editor.req_headers.read(cx).value(),
+                                )?;
+                                let response_headers = HttpRewrite::parse_headers_text(
+                                    &editor.resp_headers.read(cx).value(),
+                                )?;
+                                let http = HttpRewrite {
+                                    upstream_tls: editor.upstream_tls,
+                                    tls_insecure: editor.tls_insecure,
+                                    host: editor.http_host.read(cx).value().trim().to_owned(),
+                                    rewrite_origin: editor.rewrite_origin,
+                                    isolate_cookies: editor.isolate_cookies,
+                                    request_headers,
+                                    response_headers,
+                                };
+                                http.validate()?;
+                                rule.http = Some(http);
+                            }
+                            Ok(rule)
+                        });
                         match rule.and_then(|r| {
                             let old = editor.original.as_ref().map(|r| {
                                 if editor.original_service {
@@ -495,5 +807,49 @@ impl AppView {
             editor.error.clone(),
             actions,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{http_rewrite_summary, local_rule, service_rule};
+    use xrose_core::mesh::{ForwardProtocol, HttpHeaderEntry, HttpRewrite, PortForward};
+    use xrose_core::settings::Language;
+
+    #[test]
+    fn http_rewrite_summary_and_service_conversion_preserve_rewrite() {
+        let rewrite = HttpRewrite {
+            upstream_tls: true,
+            tls_insecure: true,
+            host: "app.internal:8443".into(),
+            rewrite_origin: true,
+            isolate_cookies: true,
+            request_headers: vec![HttpHeaderEntry {
+                name: "X-Custom".into(),
+                value: Some("1".into()),
+            }],
+            response_headers: Vec::new(),
+        };
+        let zh = http_rewrite_summary(&rewrite, false, Language::Zh);
+        assert!(zh.contains("HTTPS"));
+        assert!(zh.contains("跳过校验"));
+        assert!(zh.contains("Host: app.internal:8443"));
+        assert!(zh.contains("Origin"));
+        assert!(zh.contains("Cookie"));
+        assert!(zh.contains("1 项 Header"));
+
+        let masked = http_rewrite_summary(&rewrite, true, Language::En);
+        assert!(masked.contains("Host: •••"));
+        assert!(masked.contains("1 headers"));
+
+        let pf = PortForward {
+            protocol: ForwardProtocol::Tcp,
+            listen: "127.0.0.1:18080".parse().unwrap(),
+            target: "127.0.0.1:8080".parse().unwrap(),
+            http: Some(rewrite.clone()),
+        };
+        let sf = service_rule(&pf);
+        assert_eq!(sf.http.as_ref(), Some(&rewrite));
+        assert_eq!(local_rule(&sf).http.as_ref(), Some(&rewrite));
     }
 }

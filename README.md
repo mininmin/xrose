@@ -75,8 +75,8 @@ Xrose 提供三种独立工作模式，切换时完整保留原有节点、出�
 
 - **双后端集成与共存**：内置 EasyTier（支持自定义监听、WireGuard VPN 门户与客户端配置导出、嵌入式 MagicDNS、Zstd 压缩、多种隧道加密、虚拟 IPv6 双栈、X25519 安全模式与 ACL v1）与独立 Tailscale 组件（支持官方服务及自建 Headscale、Auth Key、临时节点、标签、Tailscale SSH、Taildrop、Peer Relay 与控制面代理），支持双后端同时在线，独立于代理内核运行并自动处理路由与 DNS 共存。
 - **出口与子网路由**：支持发布或接入出口节点与子网路由；在节点页选择组网出口即可进入组网模式，组网出口也可加入出站组作为代理模式的分流目标，两种选择独立保存；远端 Xrose 出口可按其活动配置对转发流量执行规则分流与 DNS 策略（边界见 [组网文档](docs/MESH.md#远端-xrose-出口分流)）。
-- **在线双向端口转发**：支持「本机 → 组网」与「组网 → 本机」TCP / UDP 端口转发，连接期间增删与修改规则即时生效。
-- **设备协同、遥测与配置共享**：支持快捷唤起默认终端 SSH、Tailscale Taildrop 系统文件选择与双向收发进度通知（默认保存至 `Downloads/Taildrop`），以及按需下载独立运行的 [TailRemote](https://github.com/LewisOrton/tailremote) 远程桌面快捷入口；实时展示设备直连 / 中继路径、延迟、丢包、NAT 类型与字节统计，并支持同组网 Xrose 节点间的点对点配置共享与逐项合并。详见 [异地组网文档](docs/MESH.md)。
+- **在线双向端口转发**：支持「本机 → 组网」与「组网 → 本机」TCP / UDP 端口转发，TCP 规则支持 HTTP / HTTPS 请求与响应头重写及 Cookie 隔离，连接期间增删与修改规则即时生效。
+- **设备协同、遥测与配置共享**：支持快捷唤起默认终端 SSH、Tailscale Taildrop 系统文件选择与双向收发进度通知（默认保存至 `Downloads/Taildrop`），以及按需下载独立运行的 [TailRemote](https://github.com/LewisOrton/tailremote) 远程桌面快捷入口（HTTP 直连模式自动经由 `127.0.0.1` 桥接提供安全上下文与会话隔离）；实时展示设备直连 / 中继路径、延迟、丢包、NAT 类型与字节统计，并支持同组网 Xrose 节点间的点对点配置共享与逐项合并。详见 [异地组网文档](docs/MESH.md)。
 
 ### 实时观测与可视化诊断
 
