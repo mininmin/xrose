@@ -70,7 +70,9 @@ pub fn main() -> Result<()> {
         let mut probe=None;
         let mut current_profile = boot.profile.clone();
         let baselines = BaselineReader::new(boot.baseline.proxy_tun_addresses.clone());
+        let notify_throttle = std::time::Duration::from_millis(200);
         let mut last_notify_publish = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut pending_notify_publish = false;
         loop {tokio::select!{
             command=receiver.recv()=> match command {
                 Some(WorkerCommand::Stop)|None=>break,
@@ -99,6 +101,8 @@ pub fn main() -> Result<()> {
                         if state.error.is_none() { state.error = dns_warning.clone(); }
                         final_state = state;
                         publish(&final_state);
+                        last_notify_publish = std::time::Instant::now();
+                        pending_notify_publish = false;
                     }
                 }
                 Some(WorkerCommand::CancelTaildropSend { transfer_id }) => {
@@ -112,9 +116,24 @@ pub fn main() -> Result<()> {
                 }
             },
             _ = backend_notify.notified(), if !stopping.is_cancelled() => {
-                if last_notify_publish.elapsed() >= std::time::Duration::from_millis(200)
-                    && let Ok(mut state) = backend.snapshot().await
-                {
+                if last_notify_publish.elapsed() >= notify_throttle {
+                    pending_notify_publish = false;
+                    if let Ok(mut state) = backend.snapshot().await {
+                        state.probe = probe.clone();
+                        state.forward_update = final_state.forward_update.clone();
+                        state.routes = final_state.routes.clone();
+                        if state.error.is_none() { state.error = dns_warning.clone(); }
+                        final_state = state;
+                        publish(&final_state);
+                        last_notify_publish = std::time::Instant::now();
+                    }
+                } else {
+                    pending_notify_publish = true;
+                }
+            },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(last_notify_publish + notify_throttle)), if pending_notify_publish && !stopping.is_cancelled() => {
+                pending_notify_publish = false;
+                if let Ok(mut state) = backend.snapshot().await {
                     state.probe = probe.clone();
                     state.forward_update = final_state.forward_update.clone();
                     state.routes = final_state.routes.clone();

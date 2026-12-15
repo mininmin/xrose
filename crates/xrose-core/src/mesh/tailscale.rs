@@ -1440,21 +1440,61 @@ impl Backend {
         peer_id: String,
         files: Vec<PathBuf>,
     ) -> Result<()> {
+        let record_early_failure =
+            |peer_name: String, file_names: Vec<String>, err: Error| -> Error {
+                let now = crate::util::now_unix();
+                {
+                    let mut view = self.state.lock();
+                    view.taildrop_sends.retain(|s| {
+                        s.phase == super::TaildropSendPhase::Sending
+                            || now.saturating_sub(s.updated_at) < 120
+                    });
+                    view.taildrop_sends.push(super::TaildropSendStatus {
+                        transfer_id: transfer_id.clone(),
+                        peer_id: peer_id.clone(),
+                        peer_name,
+                        file_names,
+                        current_file_index: 0,
+                        current_file_name: String::new(),
+                        sent_bytes: 0,
+                        total_bytes: 0,
+                        phase: super::TaildropSendPhase::Failed,
+                        error: Some(err.to_string()),
+                        updated_at: now,
+                    });
+                }
+                self.notify.notify_one();
+                err
+            };
+
         if files.is_empty() || files.len() > 64 {
-            return Err(Error::config("每次最多发送 1 至 64 个文件"));
+            return Err(record_early_failure(
+                String::new(),
+                Vec::new(),
+                Error::config("每次最多发送 1 至 64 个文件"),
+            ));
         }
         let mut items = Vec::with_capacity(files.len());
         let mut total_bytes: u64 = 0;
         for path in files {
-            let meta = std::fs::metadata(&path)
-                .map_err(|_| Error::config(format!("无法读取待发送文件：{}", path.display())))?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    return Err(record_early_failure(
+                        String::new(),
+                        Vec::new(),
+                        Error::config(format!("无法读取待发送文件：{}", path.display())),
+                    ));
+                }
+            };
             if !meta.is_file() {
-                return Err(Error::config(format!(
-                    "Taildrop 仅支持发送普通文件：{}",
-                    path.display()
-                )));
+                return Err(record_early_failure(
+                    String::new(),
+                    Vec::new(),
+                    Error::config(format!("Taildrop 仅支持发送普通文件：{}", path.display())),
+                ));
             }
-            let name = path
+            let Some(name) = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .filter(|n| {
@@ -1466,32 +1506,52 @@ impl Backend {
                         && !n.contains('\0')
                         && n.len() <= 255
                 })
-                .ok_or_else(|| Error::config("待发送文件名无效"))?
-                .to_owned();
+                .map(str::to_owned)
+            else {
+                return Err(record_early_failure(
+                    String::new(),
+                    Vec::new(),
+                    Error::config("待发送文件名无效"),
+                ));
+            };
             let size = meta.len();
             total_bytes = total_bytes.saturating_add(size);
             items.push((path, name, size));
         }
+        let file_names: Vec<String> = items.iter().map(|(_, n, _)| n.clone()).collect();
         let peer_name = {
             let view = self.state.lock();
             if view.phase != MeshPhase::Connected {
-                return Err(Error::other("请先连接 Tailscale 网络后再发送文件"));
+                return Err(record_early_failure(
+                    String::new(),
+                    file_names,
+                    Error::other("请先连接 Tailscale 网络后再发送文件"),
+                ));
             }
-            let peer = view
-                .peers
-                .iter()
-                .find(|p| p.id == peer_id)
-                .ok_or_else(|| Error::config("未找到目标设备"))?;
+            let Some(peer) = view.peers.iter().find(|p| p.id == peer_id) else {
+                return Err(record_early_failure(
+                    String::new(),
+                    file_names,
+                    Error::config("未找到目标设备"),
+                ));
+            };
             if !peer.online {
-                return Err(Error::other("目标设备当前不在线"));
+                return Err(record_early_failure(
+                    peer.name.clone(),
+                    file_names,
+                    Error::other("目标设备当前不在线"),
+                ));
             }
             if !peer.can_receive_files {
-                return Err(Error::other("目标设备当前不支持接收 Taildrop 文件"));
+                return Err(record_early_failure(
+                    peer.name.clone(),
+                    file_names,
+                    Error::other("目标设备当前不支持接收 Taildrop 文件"),
+                ));
             }
             peer.name.clone()
         };
 
-        let file_names: Vec<String> = items.iter().map(|(_, n, _)| n.clone()).collect();
         let file_sizes: Vec<u64> = items.iter().map(|(_, _, s)| *s).collect();
         let first_name = file_names.first().cloned().unwrap_or_default();
         let now = crate::util::now_unix();
@@ -1590,14 +1650,13 @@ impl Backend {
         total_bytes: u64,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use tokio::io::AsyncReadExt;
 
         const CHUNK_SIZE: usize = 16 * 1024 - 64;
         const MAX_IN_FLIGHT: u64 = 4 * 1024 * 1024;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<TaildropSendClientMessage>(32);
-        let mut response_stream = client.send_taildrop_files(rx).await?;
         let outgoing_files = items
             .iter()
             .map(|(_, name, size)| TaildropOutgoingFile {
@@ -1605,49 +1664,146 @@ impl Backend {
                 size: i64::try_from(*size).unwrap_or(i64::MAX),
             })
             .collect();
-        tx.send(TaildropSendClientMessage {
-            message: Some(TaildropSendClientBody::Start(TaildropSendStart {
-                endpoint_tag: "mesh-ts".into(),
-                peer_stable_id: peer_id,
-                files: outgoing_files,
-            })),
-        })
-        .await
-        .map_err(|_| Error::other("Taildrop 发送流已关闭"))?;
 
         let acked = Arc::new(AtomicU64::new(0));
         let ack_notify = Arc::new(tokio::sync::Notify::new());
-        let acked_reader = acked.clone();
-        let ack_notify_reader = ack_notify.clone();
-        let state_reader = state.clone();
-        let notify_reader = notify.clone();
-        let transfer_id_reader = transfer_id.clone();
-        let file_sizes_reader = file_sizes.clone();
-        let cancel_reader = cancel.clone();
+        let reader_done = Arc::new(AtomicBool::new(false));
 
-        let reader_handle = tokio::spawn(async move {
-            loop {
+        // Spawn the request-body writer before awaiting `send_taildrop_files(rx)`:
+        // sing-box's SendTaildropFiles handler reads `Start` and file chunks
+        // before sending any server message (which flushes HTTP/2 response headers).
+        let writer_handle = tokio::spawn({
+            let state = state.clone();
+            let notify = notify.clone();
+            let transfer_id = transfer_id.clone();
+            let acked = acked.clone();
+            let ack_notify = ack_notify.clone();
+            let reader_done = reader_done.clone();
+            let cancel = cancel.clone();
+            async move {
+                let start_sent = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                    res = tx.send(TaildropSendClientMessage {
+                        message: Some(TaildropSendClientBody::Start(TaildropSendStart {
+                            endpoint_tag: "mesh-ts".into(),
+                            peer_stable_id: peer_id,
+                            files: outgoing_files,
+                        })),
+                    }) => res,
+                };
+                if start_sent.is_err() {
+                    return Err(Error::other("Taildrop 发送流已关闭"));
+                }
+
+                let mut pushed_bytes: u64 = 0;
+                let mut buf = vec![0u8; CHUNK_SIZE];
+
+                for (idx, (path, name, _size)) in items.iter().enumerate() {
+                    if reader_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    {
+                        let mut view = state.lock();
+                        if let Some(entry) = view
+                            .taildrop_sends
+                            .iter_mut()
+                            .find(|s| s.transfer_id == transfer_id)
+                        {
+                            entry.current_file_index = idx as u32;
+                            entry.current_file_name = name.clone();
+                            entry.updated_at = crate::util::now_unix();
+                        }
+                    }
+                    notify.notify_one();
+
+                    let mut file = tokio::fs::File::open(path)
+                        .await
+                        .map_err(|err| Error::other(format!("无法打开待发送文件 {name}：{err}")))?;
+                    loop {
+                        while pushed_bytes.saturating_sub(acked.load(Ordering::Acquire))
+                            >= MAX_IN_FLIGHT
+                        {
+                            if reader_done.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                                _ = ack_notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                        }
+                        if reader_done.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let n = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                            res = file.read(&mut buf) => res
+                                .map_err(|err| Error::other(format!("读取文件 {name} 失败：{err}")))?,
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        pushed_bytes = pushed_bytes.saturating_add(n as u64);
+                        let msg = TaildropSendClientMessage {
+                            message: Some(TaildropSendClientBody::Chunk(TaildropFileChunk {
+                                data: buf[..n].to_vec(),
+                            })),
+                        };
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                            res = tx.send(msg) => res,
+                        };
+                        if sent.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let done_sent = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
+                        res = tx.send(TaildropSendClientMessage {
+                            message: Some(TaildropSendClientBody::FileDone(TaildropFileDone {})),
+                        }) => res,
+                    };
+                    if done_sent.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
+        });
+
+        let open_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::other("已取消发送")),
+            res = client.send_taildrop_files(rx) => res,
+        };
+        let reader_res = match open_res {
+            Ok(mut response_stream) => loop {
                 let msg = tokio::select! {
                     biased;
-                    _ = cancel_reader.cancelled() => return Err(Error::other("已取消发送")),
+                    _ = cancel.cancelled() => break Err(Error::other("已取消发送")),
                     next = response_stream.message() => next,
                 };
                 match msg {
                     Ok(Some(server_msg)) => match server_msg.message {
                         Some(TaildropSendServerBody::ReceivedBytes(n)) => {
-                            acked_reader.store(n.max(0) as u64, Ordering::Release);
-                            ack_notify_reader.notify_waiters();
+                            acked.store(n.max(0) as u64, Ordering::Release);
+                            ack_notify.notify_waiters();
                         }
                         Some(TaildropSendServerBody::Progress(progress)) => {
                             let idx = progress.file_index.max(0) as usize;
-                            let prior: u64 = file_sizes_reader.iter().take(idx).sum();
+                            let prior: u64 = file_sizes.iter().take(idx).sum();
                             let current = progress.sent_bytes.max(0) as u64;
                             let total_sent = prior.saturating_add(current).min(total_bytes);
-                            let mut view = state_reader.lock();
+                            let mut view = state.lock();
                             if let Some(entry) = view
                                 .taildrop_sends
                                 .iter_mut()
-                                .find(|s| s.transfer_id == transfer_id_reader)
+                                .find(|s| s.transfer_id == transfer_id)
                             {
                                 entry.current_file_index = idx as u32;
                                 if let Some(name) = entry.file_names.get(idx) {
@@ -1656,116 +1812,29 @@ impl Backend {
                                 entry.sent_bytes = total_sent;
                                 entry.updated_at = crate::util::now_unix();
                             }
-                            notify_reader.notify_one();
+                            notify.notify_one();
                         }
                         None => {}
                     },
-                    Ok(None) => return Ok(()),
+                    Ok(None) => break Ok(()),
                     Err(status) => {
-                        return Err(Error::other(format!(
+                        break Err(Error::other(format!(
                             "Taildrop 发送失败：{}",
                             status.message()
                         )));
                     }
                 }
-            }
-        });
+            },
+            Err(err) => Err(err),
+        };
 
-        let mut pushed_bytes: u64 = 0;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        let mut send_err: Option<Error> = None;
-
-        'files: for (idx, (path, name, _size)) in items.iter().enumerate() {
-            {
-                let mut view = state.lock();
-                if let Some(entry) = view
-                    .taildrop_sends
-                    .iter_mut()
-                    .find(|s| s.transfer_id == transfer_id)
-                {
-                    entry.current_file_index = idx as u32;
-                    entry.current_file_name = name.clone();
-                    entry.updated_at = crate::util::now_unix();
-                }
-            }
-            notify.notify_one();
-
-            let mut file = match tokio::fs::File::open(path).await {
-                Ok(f) => f,
-                Err(err) => {
-                    send_err = Some(Error::other(format!("无法打开待发送文件 {name}：{err}")));
-                    break 'files;
-                }
-            };
-            loop {
-                while pushed_bytes.saturating_sub(acked.load(Ordering::Acquire)) >= MAX_IN_FLIGHT {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            send_err = Some(Error::other("已取消发送"));
-                            break 'files;
-                        }
-                        _ = ack_notify.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                            if reader_handle.is_finished() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let n = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        send_err = Some(Error::other("已取消发送"));
-                        break 'files;
-                    }
-                    res = file.read(&mut buf) => match res {
-                        Ok(n) => n,
-                        Err(err) => {
-                            send_err = Some(Error::other(format!("读取文件 {name} 失败：{err}")));
-                            break 'files;
-                        }
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
-                pushed_bytes = pushed_bytes.saturating_add(n as u64);
-                let msg = TaildropSendClientMessage {
-                    message: Some(TaildropSendClientBody::Chunk(TaildropFileChunk {
-                        data: buf[..n].to_vec(),
-                    })),
-                };
-                let sent = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        send_err = Some(Error::other("已取消发送"));
-                        break 'files;
-                    }
-                    res = tx.send(msg) => res,
-                };
-                if sent.is_err() {
-                    break 'files;
-                }
-            }
-            if tx
-                .send(TaildropSendClientMessage {
-                    message: Some(TaildropSendClientBody::FileDone(TaildropFileDone {})),
-                })
-                .await
-                .is_err()
-            {
-                break 'files;
-            }
-        }
-        drop(tx);
-        let reader_res = reader_handle
+        reader_done.store(true, Ordering::Release);
+        ack_notify.notify_waiters();
+        let writer_res = writer_handle
             .await
-            .map_err(|_| Error::other("Taildrop 发送响应任务异常退出"))?;
-        if let Some(err) = send_err {
-            return Err(err);
-        }
-        reader_res
+            .map_err(|_| Error::other("Taildrop 发送任务异常退出"))?;
+        reader_res?;
+        writer_res
     }
 
     pub fn cancel_taildrop_send(&self, transfer_id: &str) {
@@ -2098,5 +2167,197 @@ mod tests {
         let decoded_progress =
             TaildropSendServerMessage::decode(&*progress.encode_to_vec()).unwrap();
         assert_eq!(decoded_progress, progress);
+    }
+
+    #[tokio::test]
+    async fn taildrop_send_does_not_deadlock_when_server_reads_before_headers() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context as TaskContext, Poll};
+        use tonic::codegen::{Service, http};
+        use tonic::server::{Grpc, NamedService, StreamingService};
+
+        #[derive(Clone)]
+        struct MockSendTaildropSvc {
+            received: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl StreamingService<TaildropSendClientMessage> for MockSendTaildropSvc {
+            type Response = TaildropSendServerMessage;
+            type ResponseStream = futures_util::stream::Iter<
+                std::vec::IntoIter<std::result::Result<TaildropSendServerMessage, tonic::Status>>,
+            >;
+            type Future = Pin<
+                Box<
+                    dyn Future<
+                            Output = std::result::Result<
+                                tonic::Response<Self::ResponseStream>,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            >;
+
+            fn call(
+                &mut self,
+                req: tonic::Request<tonic::Streaming<TaildropSendClientMessage>>,
+            ) -> Self::Future {
+                let received = self.received.clone();
+                Box::pin(async move {
+                    // Mimic sing-box StartedService.SendTaildropFiles: read Start + Chunks + FileDone
+                    // completely BEFORE returning Response (which flushes HTTP/2 response headers).
+                    let mut stream = req.into_inner();
+                    let first = stream.message().await?.unwrap();
+                    let Some(TaildropSendClientBody::Start(start)) = first.message else {
+                        return Err(tonic::Status::invalid_argument("missing start"));
+                    };
+                    assert_eq!(start.peer_stable_id, "peer-1");
+                    assert_eq!(start.files.len(), 1);
+                    let mut file_bytes = Vec::new();
+                    loop {
+                        let msg = stream.message().await?.unwrap();
+                        match msg.message {
+                            Some(TaildropSendClientBody::Chunk(chunk)) => {
+                                file_bytes.extend_from_slice(&chunk.data);
+                            }
+                            Some(TaildropSendClientBody::FileDone(_)) => break,
+                            _ => return Err(tonic::Status::invalid_argument("unexpected msg")),
+                        }
+                    }
+                    let total = file_bytes.len() as i64;
+                    *received.lock() = file_bytes;
+                    let responses = vec![
+                        Ok(TaildropSendServerMessage {
+                            message: Some(TaildropSendServerBody::ReceivedBytes(total)),
+                        }),
+                        Ok(TaildropSendServerMessage {
+                            message: Some(TaildropSendServerBody::Progress(
+                                TaildropSendProgressProto {
+                                    file_index: 0,
+                                    sent_bytes: total,
+                                    file_completed: true,
+                                },
+                            )),
+                        }),
+                    ];
+                    Ok(tonic::Response::new(futures_util::stream::iter(responses)))
+                })
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockStartedService {
+            received: Arc<Mutex<Vec<u8>>>,
+        }
+
+        impl NamedService for MockStartedService {
+            const NAME: &'static str = "daemon.StartedService";
+        }
+
+        impl Service<http::Request<tonic::body::Body>> for MockStartedService {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = Pin<
+                Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<std::result::Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+                let svc = MockSendTaildropSvc {
+                    received: self.received.clone(),
+                };
+                Box::pin(async move {
+                    let mut grpc = Grpc::new(ProstCodec::<
+                        TaildropSendServerMessage,
+                        TaildropSendClientMessage,
+                    >::default());
+                    Ok(grpc.streaming(svc, req).await)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_svc = MockStartedService {
+            received: received.clone(),
+        };
+        let server_task = tokio::spawn(async move {
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            tonic::transport::Server::builder()
+                .add_service(server_svc)
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("payload.bin");
+        let payload = vec![0xABu8; 64 * 1024 + 123];
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = Client {
+            channel,
+            secret: "fixture-secret".into(),
+        };
+        let state = Arc::new(Mutex::new(MeshRuntimeView {
+            taildrop_sends: vec![crate::mesh::TaildropSendStatus {
+                transfer_id: "tx-1".into(),
+                peer_id: "peer-1".into(),
+                peer_name: "peer-one".into(),
+                file_names: vec!["payload.bin".into()],
+                current_file_index: 0,
+                current_file_name: "payload.bin".into(),
+                sent_bytes: 0,
+                total_bytes: payload.len() as u64,
+                phase: crate::mesh::TaildropSendPhase::Sending,
+                error: None,
+                updated_at: 0,
+            }],
+            ..Default::default()
+        }));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Backend::run_taildrop_send(
+                client,
+                state.clone(),
+                notify,
+                "tx-1".into(),
+                "peer-1".into(),
+                vec![(file_path, "payload.bin".into(), payload.len() as u64)],
+                vec![payload.len() as u64],
+                payload.len() as u64,
+                cancel,
+            ),
+        )
+        .await
+        .expect("Taildrop send must not deadlock")
+        .unwrap();
+
+        assert_eq!(*received.lock(), payload);
+        assert_eq!(
+            state.lock().taildrop_sends[0].sent_bytes,
+            payload.len() as u64
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
     }
 }
