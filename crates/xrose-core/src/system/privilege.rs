@@ -601,7 +601,7 @@ pub fn invalidate_status() {
 }
 
 /// Revision number bumped when helper behavior changes without a wire protocol bump.
-pub const HELPER_REVISION: u32 = 3;
+pub const HELPER_REVISION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHelperSignature {

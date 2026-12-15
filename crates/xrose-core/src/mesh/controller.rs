@@ -656,7 +656,10 @@ impl MeshController {
         .await
         .map_err(|err| {
             let text = err.to_string();
-            if text.contains("请求格式无效") || text.contains("不兼容") {
+            if text.contains("请求解析失败")
+                || text.contains("请求格式无效")
+                || text.contains("不兼容")
+            {
                 Error::other("请先在「设置 → 提权助手」更新提权助手后再使用 Taildrop 发送功能")
             } else {
                 err

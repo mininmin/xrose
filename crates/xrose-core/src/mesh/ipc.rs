@@ -886,4 +886,25 @@ mod tests {
         child.wait().unwrap();
         assert!(!owner.alive());
     }
+
+    #[test]
+    fn send_taildrop_helper_request_roundtrips_json() {
+        let req = crate::system::privilege::HelperRequest::Mesh {
+            request: Box::new(MeshRequest {
+                version: PROTOCOL_VERSION,
+                owner_pid: 42,
+                session: MeshSecret("session-fixture".into()),
+                command: MeshCommand::SendTaildrop {
+                    profile_id: "ts-1".into(),
+                    transfer_id: "tx-1".into(),
+                    peer_id: "peer-1".into(),
+                    files: vec![PathBuf::from("fixture.txt")],
+                },
+            }),
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: crate::system::privilege::HelperRequest =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+    }
 }
