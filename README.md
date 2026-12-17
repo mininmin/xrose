@@ -261,8 +261,3 @@ xrose-cli mcp serve                           # 启动 MCP stdio 桥接（由桌
 - [桌面发布与打包说明](docs/RELEASE.md)
 - [UI 规范](docs/DESIGN.md)
 - [路线图与里程碑（Project Xristina）](docs/ROADMAP.md)
-
-## 开源许可与致谢
-
-- Xrose 采用 **GPL-3.0-or-later** 许可协议，详见 [LICENSE](LICENSE)。
-- 界面框架基于 GPUI / GPUI Kit（Apache-2.0）；运行时调用的 `sing-box`、`Xray-core`、`EasyTier`、`Tailscale` 及预置规则集均适用各自上游项目的开源许可证。
